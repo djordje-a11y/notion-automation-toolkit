@@ -23,6 +23,7 @@
     "notion:review-run": "node ./bin/notion-auto.js review-run",
     "notion:review-comment": "node ./bin/notion-auto.js review-comment",
     "notion:mr-watch": "node ./bin/notion-auto.js mr-watch",
+    "notion:slack-review": "node ./bin/notion-auto.js slack-review",
     "notion:mcp-handoff": "bash ./scripts/notion-mcp-handoff.sh"
   }
 }

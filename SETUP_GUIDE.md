@@ -255,6 +255,11 @@ Edit `/path/to/your/repo/.notion.local`.
 | `GITLAB_REVIEW_AGENT` | Unattended review agent: `cursor` (cursor-agent, default) or `claude` (Claude Code) |
 | `GITLAB_REVIEW_CLAUDE_BIN` | Path to `claude` when it is not on PATH, in `~/.local/bin`, or in the editor extension |
 | `GITLAB_REVIEW_AUTO_PUBLISH` | Allow the dispatched agent to post findings with `review-comment` (default `false`) |
+| `SLACK_REVIEW_WATCH` | Bridge runs `notion-auto slack-review`: review MRs you are mentioned on in Slack, approve once every thread is resolved (default `false`) |
+| `SLACK_TOKEN` | Slack user token (`xoxp-...`) with `groups:history` / `channels:history`, or a bot token whose bot is in the channel |
+| `SLACK_REVIEW_CHANNEL_ID` / `SLACK_REVIEW_USER_ID` | Channel to watch and the Slack user whose mentions trigger a review |
+| `SLACK_REVIEW_INTERVAL_SECONDS` | Bridge timer for slack-review (default `60`) |
+| `SLACK_REVIEW_AUTO_APPROVE` / `SLACK_REVIEW_REQUIRE_PIPELINE` | Approve when every thread is resolved / only after the head pipeline passed (both default `true`) |
 
 See `.notion.local.example` for all options with inline comments.
 

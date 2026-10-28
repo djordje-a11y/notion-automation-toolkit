@@ -68,6 +68,10 @@ const SCRIPT_MAP = {
     script: path.resolve(TOOLKIT_ROOT, 'scripts/notion-mr-watch.js'),
     prependArgs: [],
   },
+  'slack-review': {
+    script: path.resolve(TOOLKIT_ROOT, 'scripts/notion-slack-review.js'),
+    prependArgs: [],
+  },
 };
 
 function printUsage() {
@@ -98,6 +102,7 @@ function printUsage() {
       '  review  Write a GitLab MR review handoff (@notion-review-<iid>.md)',
       '  review-run  Write the handoff and dispatch cursor-agent for the MR',
       '  review-comment  Post a GitLab MR comment after the review discussion',
+      '  slack-review  Review MRs you are mentioned on in Slack; approve once every thread is resolved',
       '',
       'Examples:',
       '  na init --workspace /path/to/repo',
@@ -113,6 +118,7 @@ function printUsage() {
       '  na review-run --mr-iid 42',
       '  na review-comment --mr-iid 42 --body "Consider X instead of Y"',
       '  na mr-watch --list',
+      '  na slack-review --check',
       '',
     ].join('\n'),
   );

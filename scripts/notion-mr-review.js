@@ -3,7 +3,7 @@
  * GitLab MR review helper.
  *
  * - review: fetch MR + diff and write @notion-review-<iid>.md (same flow as ticket handoff)
- * - review-comment: post a GitLab note
+ * - review-comment: post a GitLab note, or reply to / resolve a discussion
  * - review-run / --dispatch: write the handoff and run cursor-agent or Claude Code unattended
  */
 
@@ -44,6 +44,7 @@ const MAX_DIFF_CHARS = 60_000;
 const MAX_FILE_DIFF_LINES = 200;
 const MAX_FILES = 30;
 const MAX_EXISTING_NOTES = 15;
+const MAX_OWN_THREAD_NOTE_CHARS = 800;
 const SKIP_DIFF_NAME_RE = /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|.*\.min\.(js|css)|.*\.map)$/i;
 
 const DEFAULT_REVIEW_RULES = [
@@ -68,6 +69,7 @@ const DEFAULT_AUTO_REVIEW_RULES = [
   '- Skip findings already covered by existing comments.',
   '- Post with `notion-auto review-comment --mr-iid <iid> --body "<comment>"`.',
   '- Optional inline: add `--path <file> --line <n>`.',
+  '- End your final output with `REVIEW_RESULT: complete` or `REVIEW_RESULT: incomplete <reason>`.',
 ].join('\n');
 
 const colors = {
@@ -426,6 +428,47 @@ function formatExistingNotes(notes) {
     .join('\n');
 }
 
+// Unresolved discussions started by the token owner: what a re-review has to follow up on.
+async function fetchOwnOpenThreads(config, projectRef, iid) {
+  const [me, discussions] = await Promise.all([
+    gitlabRequest(config, '/user'),
+    gitlabRequest(config, `/projects/${projectRef}/merge_requests/${iid}/discussions?per_page=100`),
+  ]);
+  const meId = Number(me?.id || 0);
+  return (Array.isArray(discussions) ? discussions : [])
+    .map((discussion) => ({
+      id: String(discussion?.id || ''),
+      notes: (discussion?.notes || []).filter((note) => !note.system),
+    }))
+    .filter((thread) => {
+      const resolvable = thread.notes.filter((note) => note.resolvable);
+      return (
+        thread.notes.length > 0 &&
+        Number(thread.notes[0].author?.id) === meId &&
+        resolvable.length > 0 &&
+        !resolvable.every((note) => note.resolved)
+      );
+    });
+}
+
+function formatOwnThreads(threads) {
+  if (threads.length === 0) return '_You have no open threads on this MR._';
+  return threads
+    .map((thread) => {
+      const position = thread.notes[0]?.position || null;
+      const where = position
+        ? ` (\`${position.new_path || position.old_path}\`${position.new_line || position.old_line ? `:${position.new_line || position.old_line}` : ''})`
+        : '';
+      const notes = thread.notes.map((note) => {
+        const author = String(note?.author?.username || 'unknown');
+        const body = String(note?.body || '').trim().slice(0, MAX_OWN_THREAD_NOTE_CHARS) || '(empty)';
+        return `- [${String(note?.created_at || '')}] @${author}: ${body.replace(/\s+/g, ' ')}`;
+      });
+      return [`### Thread \`${thread.id}\`${where}`, '', ...notes].join('\n');
+    })
+    .join('\n\n');
+}
+
 async function readRulesText(rulesFile, fallback = DEFAULT_REVIEW_RULES) {
   try {
     const text = await fs.readFile(rulesFile, 'utf8');
@@ -520,6 +563,8 @@ function buildReviewHandoff({
   workspace,
   autoPublish,
   toolkitBin,
+  reReview = false,
+  ownThreadsText = '',
 }) {
   const title = String(mr?.title || `MR !${iid}`).trim();
   const url = String(mr?.web_url || '').trim();
@@ -542,6 +587,7 @@ function buildReviewHandoff({
         '3) Post each finding now (publishing is pre-authorized). Do not wait.',
         '4) Do not approve, merge, or post praise / LGTM.',
         '5) When finished (posted or nothing to post), delete root aliases `notion-review-<iid>.md` and `notion-review.md` if it points at this MR. Leave `.notion/reviews/` archives alone.',
+        '6) End your final output with exactly one line: `REVIEW_RESULT: complete` when every step the skill requires ran (whether or not you posted anything), or `REVIEW_RESULT: incomplete <reason>` when anything was missing or failed. Automation approves the MR only after a complete review.',
       ]
     : [
         'Open a **new** Cursor Agent chat and attach this file (`@` it). Do not mix this review with a ticket implementation chat.',
@@ -553,6 +599,27 @@ function buildReviewHandoff({
         '4) Do not post, reply, resolve, or approve until the user confirms the exact action.',
         '5) After this handoff is consumed (read + context built), delete root aliases `notion-review-<iid>.md` and `notion-review.md` if it points at this MR. Leave `.notion/reviews/` archives alone. Remaining root `notion-review-*.md` files mean unconsumed reviews.',
       ];
+
+  const reReviewSection = reReview
+    ? [
+        '## Re-review',
+        '',
+        'You reviewed this MR before. The author has since pushed, answered your threads, or asked you to look again.',
+        '',
+        '1) For each of your open threads below, check it against the current head:',
+        '   - Fixed, or the author\'s answer settles it: reply with one plain sentence saying what you checked, and resolve the thread:',
+        `     \`${commentCmd} --discussion-id <thread id> --resolve true --body "<reply>"\``,
+        '   - Not fixed, or the answer does not settle it: reply with what is still wrong and leave the thread open:',
+        `     \`${commentCmd} --discussion-id <thread id> --body "<reply>"\``,
+        '2) Review what changed since your last review for new real issues, and post them as new findings.',
+        '3) Never reply to or resolve threads started by someone else.',
+        '',
+        '### Your open threads',
+        '',
+        ownThreadsText,
+        '',
+      ]
+    : [];
 
   const postingSection = autoPublish
     ? [
@@ -589,12 +656,13 @@ function buildReviewHandoff({
     `- **This file:** \`${aliasPath}\``,
     `- **Archive:** \`${archivePath}\``,
     notionUrl ? `- **Notion ticket:** ${notionUrl}` : '- **Notion ticket:** _(not found in MR description)_',
-    `- **Mode:** ${autoPublish ? 'unattended auto-publish' : 'human-in-the-loop'}`,
+    `- **Mode:** ${autoPublish ? 'unattended auto-publish' : 'human-in-the-loop'}${reReview ? ' (re-review)' : ''}`,
     '',
     ...intro,
     '',
     '---',
     '',
+    ...reReviewSection,
     '## Review rules',
     '',
     rulesText.trim(),
@@ -678,6 +746,8 @@ function printUsage(mode) {
     print('  --mr-iid <id> | --mr-url <url>');
     print('  --body "<markdown comment>"');
     print('  --path <file> --line <n>   (inline discussion when possible)');
+    print('  --discussion-id <id>       (reply in an existing thread)');
+    print('  --resolve true             (with --discussion-id: resolve the thread after the reply)');
     print('  --dry-run true|false');
     print('');
   } else if (mode === 'run') {
@@ -691,6 +761,7 @@ function printUsage(mode) {
     print('  --workspace <path>');
     print('  --mr-iid <id> | --mr-url <url>');
     print('  --auto-publish true|false');
+    print('  --re-review true|false     (follow up on your open threads instead of a first review)');
     print('  --agent cursor|claude (default GITLAB_REVIEW_AGENT or cursor)');
     print('  --background true|false');
     print('  --dry-run true|false');
@@ -722,18 +793,29 @@ async function resolveProjectRef(config, remoteUrl, urlProjectPath) {
   return encodeURIComponent(inferred);
 }
 
-async function postReviewComment(config, projectRef, iid, { body, filePath, line, dryRun }) {
+async function postReviewComment(config, projectRef, iid, { body, filePath, line, discussionId, resolve, dryRun }) {
   const text = String(body || '').trim();
-  if (!text) fail('Comment body is required (--body).');
+  if (!text && !(discussionId && resolve)) fail('Comment body is required (--body).');
+  if (resolve && !discussionId) fail('--resolve needs --discussion-id <thread id>.');
   const lower = text.toLowerCase();
   if (/^(lgtm|looks good|nice work|approved?)\b/.test(lower) && text.length < 40) {
     fail('Refusing to post an approval-only comment. Write a specific finding or skip.');
   }
 
   if (dryRun) {
-    print(`[dry-run] would post on !${iid}${filePath ? ` ${filePath}:${line || ''}` : ''}:`, colors.yellow);
-    print(text, colors.dim);
+    const target = discussionId ? ` thread ${discussionId}${resolve ? ' (resolve)' : ''}` : filePath ? ` ${filePath}:${line || ''}` : '';
+    print(`[dry-run] would post on !${iid}${target}:`, colors.yellow);
+    if (text) print(text, colors.dim);
     return { posted: false, dryRun: true };
+  }
+
+  if (discussionId) {
+    const discussionPath = `/projects/${projectRef}/merge_requests/${iid}/discussions/${encodeURIComponent(discussionId)}`;
+    if (text) {
+      await gitlabRequest(config, `${discussionPath}/notes`, { method: 'POST', body: { body: text } });
+    }
+    if (resolve) await gitlabRequest(config, `${discussionPath}?resolved=true`, { method: 'PUT' });
+    return { posted: Boolean(text), reply: true, resolved: Boolean(resolve) };
   }
 
   const mr = await gitlabRequest(config, `/projects/${projectRef}/merge_requests/${iid}`);
@@ -782,7 +864,7 @@ async function writeReviewHandoff(config, projectRef, iid) {
     fail(`Skipping own MR !${iid} (set GITLAB_REVIEW_SKIP_OWN=false to override).`);
   }
 
-  const [changes, notes, rulesText] = await Promise.all([
+  const [changes, notes, rulesText, ownThreads] = await Promise.all([
     fetchMrDiffs(config, projectRef, iid),
     gitlabRequest(
       config,
@@ -792,6 +874,7 @@ async function writeReviewHandoff(config, projectRef, iid) {
       config.autoPublish ? config.autoRulesFile : config.rulesFile,
       config.autoPublish ? DEFAULT_AUTO_REVIEW_RULES : DEFAULT_REVIEW_RULES,
     ),
+    config.reReview ? fetchOwnOpenThreads(config, projectRef, iid) : Promise.resolve([]),
   ]);
 
   const title = String(mr?.title || `MR !${iid}`).trim();
@@ -814,6 +897,8 @@ async function writeReviewHandoff(config, projectRef, iid) {
     workspace: config.rootWorkspace,
     autoPublish: config.autoPublish,
     toolkitBin: path.resolve(TOOLKIT_ROOT, 'bin/notion-auto.js'),
+    reReview: config.reReview,
+    ownThreadsText: formatOwnThreads(ownThreads),
   });
 
   if (config.dryRun) {
@@ -950,6 +1035,7 @@ async function resolveGitlabConfig(args, workspace) {
       process.env.GITLAB_REVIEW_AUTO_PUBLISH || loadedEnv.values.GITLAB_REVIEW_AUTO_PUBLISH || '',
     ),
     background: parseBoolean(getOptionalArg(args, 'background', 'false'), false),
+    reReview: parseBoolean(getOptionalArg(args, 're-review', 'false'), false),
     reviewAgent,
     agentCommand: getOptionalArg(
       args,
@@ -1189,9 +1275,16 @@ async function main(argv = process.argv) {
       body: getOptionalArg(args, 'body'),
       filePath: getOptionalArg(args, 'path'),
       line: getOptionalArg(args, 'line'),
+      discussionId: getOptionalArg(args, 'discussion-id'),
+      resolve: parseBoolean(getOptionalArg(args, 'resolve', 'false'), false),
       dryRun: config.dryRun,
     });
     if (result.dryRun) return 0;
+    if (result.reply) {
+      const done = [result.posted ? 'reply posted' : '', result.resolved ? 'thread resolved' : ''].filter(Boolean);
+      print(`!${mrRef.iid}: ${done.join(', ')}`, colors.green);
+      return 0;
+    }
     print(`Comment posted on !${mrRef.iid}${result.inline ? ' (inline)' : ''}`, colors.green);
     if (result.url) print(result.url, colors.dim);
     return 0;

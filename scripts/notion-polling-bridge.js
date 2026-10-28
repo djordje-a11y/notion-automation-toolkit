@@ -82,6 +82,8 @@ const DEFAULT_REVIEW_STATE_FILE = '.notion/review-state.json';
 const DEFAULT_GITLAB_MR_WATCH = false;
 const DEFAULT_GITLAB_MR_WATCH_REVIEW_INTERVAL_SECONDS = 300;
 const DEFAULT_GITLAB_MR_WATCH_DEPLOY_INTERVAL_SECONDS = 900;
+const DEFAULT_SLACK_REVIEW_WATCH = false;
+const DEFAULT_SLACK_REVIEW_INTERVAL_SECONDS = 60;
 // Ordered earliest -> latest. Merge sync only moves tickets forward to the merged status.
 const DEFAULT_GITLAB_MERGE_SYNC_STATUS_ORDER = [
   'Not Started',
@@ -128,6 +130,8 @@ let lastGitlabReviewSyncAtMs = 0;
 let lastMrWatchReviewAtMs = 0;
 let lastMrWatchDeployAtMs = 0;
 let mrWatchChild = null;
+let lastSlackReviewAtMs = 0;
+let slackReviewChild = null;
 let gitlabSyncConfigWarningPrinted = false;
 let gitlabReviewConfigWarningPrinted = false;
 let stopping = false;
@@ -312,6 +316,8 @@ async function loadNotionEnvValues(args) {
     'GITLAB_MR_WATCH',
     'GITLAB_MR_WATCH_REVIEW_INTERVAL_SECONDS',
     'GITLAB_MR_WATCH_DEPLOY_INTERVAL_SECONDS',
+    'SLACK_REVIEW_WATCH',
+    'SLACK_REVIEW_INTERVAL_SECONDS',
     'NOTION_ENV_FILE',
   ];
 
@@ -762,6 +768,22 @@ function buildRuntimeConfig(args, envValues) {
           process.env.GITLAB_MR_WATCH_DEPLOY_INTERVAL_SECONDS ||
             envValues.GITLAB_MR_WATCH_DEPLOY_INTERVAL_SECONDS,
           DEFAULT_GITLAB_MR_WATCH_DEPLOY_INTERVAL_SECONDS,
+        ),
+      ) * 1000,
+    slackReviewWatch: parseBoolean(
+      getOptionalArg(
+        args,
+        'slack-review-watch',
+        process.env.SLACK_REVIEW_WATCH || envValues.SLACK_REVIEW_WATCH || String(DEFAULT_SLACK_REVIEW_WATCH),
+      ),
+      DEFAULT_SLACK_REVIEW_WATCH,
+    ),
+    slackReviewIntervalMs:
+      Math.max(
+        30,
+        parseInteger(
+          process.env.SLACK_REVIEW_INTERVAL_SECONDS || envValues.SLACK_REVIEW_INTERVAL_SECONDS,
+          DEFAULT_SLACK_REVIEW_INTERVAL_SECONDS,
         ),
       ) * 1000,
   };
@@ -1628,6 +1650,39 @@ function runMrWatchPassIfDue(config) {
   });
 }
 
+// Runs `notion-slack-review.js` without awaiting it, like mr-watch: a review agent can take
+// many minutes. Output is relayed into the bridge log.
+function runSlackReviewPassIfDue(config) {
+  if (!config.slackReviewWatch || slackReviewChild) return;
+  const now = Date.now();
+  if (now - lastSlackReviewAtMs < config.slackReviewIntervalMs) return;
+  lastSlackReviewAtMs = now;
+  const script = path.resolve(TOOLKIT_ROOT, 'scripts/notion-slack-review.js');
+  const args = [script, '--workspace', config.rootWorkspace];
+  if (config.dryRun) args.push('--dry-run', 'true');
+  const child = spawn('node', args, {
+    cwd: config.rootWorkspace,
+    env: process.env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  slackReviewChild = child;
+  const relay = (chunk) => {
+    for (const line of String(chunk || '').split(/\r?\n/)) {
+      if (line.trim()) print(`[slack-review] ${line}`);
+    }
+  };
+  child.stdout.on('data', relay);
+  child.stderr.on('data', relay);
+  child.on('exit', (code) => {
+    slackReviewChild = null;
+    if (code) print(`[slack-review] pass exited with code ${code}`, colors.yellow);
+  });
+  child.on('error', (error) => {
+    slackReviewChild = null;
+    print(`[slack-review] could not start: ${error?.message || error}`, colors.yellow);
+  });
+}
+
 async function writeActiveTicketsIndex(config, ticketsMap) {
   const tickets = ticketsMap && typeof ticketsMap === 'object' ? ticketsMap : {};
   const rows = Object.values(tickets)
@@ -2311,6 +2366,7 @@ async function runPollingLoop(config) {
       }
 
       runMrWatchPassIfDue(config);
+      runSlackReviewPassIfDue(config);
 
       const reviewSyncResult = await syncAssignedMergeRequestReviews(config);
       if (reviewSyncResult.attempted && reviewSyncResult.written > 0) {
@@ -2481,6 +2537,14 @@ async function main(argv = process.argv) {
     );
   } else {
     print('mr-watch: disabled', colors.dim);
+  }
+  if (config.slackReviewWatch) {
+    print(
+      `slack-review: enabled interval=${Math.round(config.slackReviewIntervalMs / 1000)}s (review MRs you are mentioned on, approve once every thread is resolved)`,
+      colors.dim,
+    );
+  } else {
+    print('slack-review: disabled', colors.dim);
   }
   if (config.gitlabReviewOnAssign) {
     print(

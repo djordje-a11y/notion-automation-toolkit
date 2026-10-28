@@ -278,6 +278,20 @@ Or run one MR immediately:
 notion-auto review-run --mr-iid <id>
 ```
 
+### Phase 8 — Optional Slack review watch (review when mentioned, approve when resolved)
+
+The user creates a Slack app with User Token Scopes `groups:history` and `channels:history`, installs it, and gives you the `xoxp-...` token. Steps are in `README.md` § Slack Review Watch. Add:
+
+```bash
+SLACK_REVIEW_WATCH="true"
+SLACK_TOKEN="xoxp-..."                    # Slack user token with groups:history
+SLACK_REVIEW_CHANNEL_ID="C0C6JLEGFFS"     # #project-reviews
+SLACK_REVIEW_USER_ID="U0ARRFCKGRL"        # whose mentions trigger a review
+GITLAB_REVIEW_AGENT="claude"
+```
+
+Then run `notion-auto slack-review --check` (expect three `[OK]`) and restart the bridge. Each minute it reviews MRs where the user is mentioned in the channel and is a GitLab reviewer (never their own MRs). A later mention runs a re-review that replies on and resolves the user's own fixed threads. It approves the MR once every thread is resolved, the last complete review covered the head, and the pipeline passed. Test with `notion-auto slack-review --mr-url <mr url>`.
+
 ---
 
 ## Mode selection
@@ -313,6 +327,9 @@ Manual fallback:
 | Ticket stays in backlog after intake | Sprint not set / wrong option | Confirm `Sprint` property exists; set `NOTION_CURRENT_SPRINT` to exact option text; ensure integration can update pages |
 | Sub-tasks still in backlog | Cascade missed | Confirm `Sub-item` relation is populated; `NOTION_SPRINT_CASCADE_SUBITEMS=true` |
 | `GITLAB_TOKEN is required` | Done-flow not configured | Add token or use `--push-only true` |
+| slack-review `channel_not_found` / `not_in_channel` | Token cannot read the channel | User token: add `groups:history` and reinstall the app; bot token: invite the bot to the channel |
+| slack-review mention ignored | Not a reviewer, or own MR | Expected: only MRs listing the user as reviewer are reviewed |
+| slack-review never approves | Open thread, failed pipeline, or incomplete review | `notion-auto slack-review --list` shows the last error; mention again or run `--mr-url` to retry |
 
 Full troubleshooting: `SETUP_GUIDE.md` § Troubleshooting.
 

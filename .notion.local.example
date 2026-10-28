@@ -199,6 +199,25 @@ NOTION_AGENT_RULES_FILE=".notion/agent-rules.md"
 # Optional overrides:
 # GITLAB_REVIEW_AGENT_MODEL="auto"
 # GITLAB_REVIEW_AGENT_COMMAND='$HOME/.local/bin/cursor-agent --force --print --trust --approve-mcps --workspace "$PWD" "Read $GITLAB_REVIEW_HANDOFF_FILE and complete the unattended GitLab review."'
+#
+# Slack review watch (run by the bridge; or from cron: * * * * * notion-auto slack-review --workspace <repo>).
+# Reviews an MR whenever SLACK_REVIEW_USER_ID is mentioned on it in SLACK_REVIEW_CHANNEL_ID and
+# the GITLAB_TOKEN owner is a reviewer (never their own MRs). Later mentions re-review: the agent
+# replies on its own open threads and resolves the fixed ones. Once every thread is resolved, the
+# last complete review covered the head, and the pipeline passed, the MR is approved.
+# Uses GITLAB_REVIEW_AGENT and its MCP setup. Check with: notion-auto slack-review --check
+# SLACK_REVIEW_WATCH="false"
+# Slack user token (xoxp-...) with groups:history (private channel) / channels:history (public).
+# SLACK_TOKEN="xoxp-..."
+# SLACK_REVIEW_CHANNEL_ID="C0C6JLEGFFS"
+# SLACK_REVIEW_USER_ID="U0ARRFCKGRL"
+# SLACK_REVIEW_INTERVAL_SECONDS="60"
+# Set false to stop at "ready to approve" instead of approving.
+# SLACK_REVIEW_AUTO_APPROVE="true"
+# SLACK_REVIEW_REQUIRE_PIPELINE="true"
+# SLACK_REVIEW_AGENT_TIMEOUT_MINUTES="30"
+# How far back to look for threads that got new replies.
+# SLACK_REVIEW_LOOKBACK_DAYS="7"
 
 # --- Optional: agent runtime ---
 

@@ -120,6 +120,7 @@ notion-auto push         --message "Implement ticket changes"
 notion-auto review       --mr-iid 42
 notion-auto review-run   --mr-iid 42
 notion-auto review-comment --mr-iid 42 --body "Consider X instead of Y"
+notion-auto slack-review --check
 ```
 
 Always run/start/stop via `notion-auto` when validating toolkit behavior.
@@ -391,6 +392,44 @@ notion-auto review-comment --mr-iid 42 --body "Consider handling the empty list 
 ```
 
 This uses the same GitLab poll as ticket intake. A webhook is not required.
+
+## Slack Review Watch: review when mentioned, approve when resolved
+
+`notion-auto slack-review` watches the MR notifier channel in Slack and reviews an MR whenever you are mentioned on it. That covers the "New MR ready for review" and "Review requested" posts, and thread replies that ping you.
+
+```bash
+SLACK_REVIEW_WATCH="true"
+SLACK_TOKEN="xoxp-..."                    # Slack user token with groups:history
+SLACK_REVIEW_CHANNEL_ID="C0C6JLEGFFS"     # #project-reviews
+SLACK_REVIEW_USER_ID="U0ARRFCKGRL"        # whose mentions trigger a review
+GITLAB_REVIEW_AGENT="claude"
+```
+
+On each pass (the bridge runs one every `SLACK_REVIEW_INTERVAL_SECONDS`, default 60):
+
+1. It reads new channel messages and thread replies that mention `SLACK_REVIEW_USER_ID`. A thread reply takes the MR link from its parent post.
+2. It reviews the MR only if GitLab lists the `GITLAB_TOKEN` owner as a reviewer, the owner is not the author, and the MR is open and not a draft. The notifier also pings you in threads about your own MRs ("X left comments", "pipeline failed"). Those pings are ignored.
+3. The first mention runs the unattended review (`review-run`, auto-publish). A later mention is a re-review: the agent checks each of your open threads against the new head, then replies and resolves it if fixed, or replies and leaves it open if not. It also posts any new findings. It never touches threads other people started. A mention with no new commits or comments since the last review is skipped.
+4. It approves the MR (as the `GITLAB_TOKEN` owner) once all of these hold:
+   - every thread on the MR is resolved, including other reviewers' threads
+   - the last review covered the current head commit
+   - that review ended with `REVIEW_RESULT: complete`
+   - the head pipeline passed
+   
+   If the author pushes and no thread is open, it re-reviews the new head first. An incomplete or failed review is never approved; mention again, or run `--mr-url`, to retry.
+
+The review agent never approves; the script does, and only on the conditions above. Set `SLACK_REVIEW_AUTO_APPROVE="false"` to stop at "ready to approve", or `SLACK_REVIEW_REQUIRE_PIPELINE="false"` to skip the pipeline check.
+
+**Slack token.** A background process cannot use the Slack MCP connector, so the watcher needs its own token. Create an app at <https://api.slack.com/apps> (From scratch). Under **OAuth & Permissions → User Token Scopes**, add `groups:history` (for a private channel like `#project-reviews`) and `channels:history` (for a public channel). Install it to the workspace; an admin may have to approve. Then copy the **User OAuth Token** (`xoxp-...`). A user token reads the channel as you, so no bot has to join it. A bot token (`xoxb-...`) also works if the bot is invited to the channel.
+
+```bash
+notion-auto slack-review --check                 # Slack token, channel access, GitLab user
+notion-auto slack-review --list                  # MRs being followed and their state
+notion-auto slack-review --mr-url <mr url>       # review one MR now, as if you were mentioned
+notion-auto slack-review --since-hours 8         # first pass only: also pick up earlier mentions
+```
+
+The first pass only records where to start, so older posts are not reviewed unless you pass `--since-hours`. Without the bridge, run it from cron: `* * * * * cd /path/to/repo && notion-auto slack-review`. State lives in `.notion/slack-review.json`, review logs in `.notion/slack-review/<project>-<iid>.log`. MRs from other GitLab projects are reviewed through the API and GitLab MCP; the agent runs in this workspace either way.
 
 ## Merge To Notion Status Sync
 

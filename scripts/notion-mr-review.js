@@ -4,12 +4,13 @@
  *
  * - review: fetch MR + diff and write @notion-review-<iid>.md (same flow as ticket handoff)
  * - review-comment: post a GitLab note
- * - review-run / --dispatch: write the handoff and run cursor-agent unattended
+ * - review-run / --dispatch: write the handoff and run cursor-agent or Claude Code unattended
  */
 
 import process from 'process';
 import path from 'path';
 import { spawn } from 'child_process';
+import { constants as fsConstants } from 'fs';
 import fs from 'fs/promises';
 import { fileURLToPath } from 'url';
 
@@ -28,7 +29,17 @@ const DEFAULT_AGENT_MODEL = 'auto';
 const DEFAULT_UNSET_CURSOR_API_KEY = true;
 const DEFAULT_AGENT_HEADLESS_PRINT = true;
 const DEFAULT_REVIEW_AGENT_COMMAND =
-  '$HOME/.local/bin/cursor-agent --force --print --trust --approve-mcps --workspace "$PWD" "Read $GITLAB_REVIEW_HANDOFF_FILE and complete the unattended GitLab review. Follow the auto-review rules in that file. Post each real finding with notion-auto review-comment. If notion-auto is missing, use node $GITLAB_REVIEW_TOOLKIT_BIN review-comment. Do not wait for a human. Do not approve or merge."';
+  '$HOME/.local/bin/cursor-agent --force --print --trust --approve-mcps --workspace "$PWD" "Read $GITLAB_REVIEW_HANDOFF_FILE and complete the unattended GitLab review. Follow the auto-review rules in that file, including the meetric-code-review skill they require. Post each real finding through GitLab MCP, or with notion-auto review-comment (node $GITLAB_REVIEW_TOOLKIT_BIN review-comment if notion-auto is missing). Do not wait for a human. Do not approve or merge."';
+const REVIEW_AGENT_PROMPT =
+  'Read $GITLAB_REVIEW_HANDOFF_FILE and complete the unattended GitLab review. Follow the auto-review rules in that file, including the meetric-code-review skill they require. Post each real finding through GitLab MCP, or with node $GITLAB_REVIEW_TOOLKIT_BIN review-comment. Do not wait for a human. Do not approve or merge.';
+const DEFAULT_CLAUDE_REVIEW_AGENT_COMMAND = [
+  `"$GITLAB_REVIEW_CLAUDE_BIN" -p "${REVIEW_AGENT_PROMPT}"`,
+  '--allowedTools "Read" "Glob" "Grep" "Skill" "Task" "mcp__gitlab" "mcp__notion"',
+  '"Bash(notion-auto review-comment:*)" "Bash(node $GITLAB_REVIEW_TOOLKIT_BIN review-comment:*)"',
+  '"Bash(rm -f notion-review-*)"',
+  '--disallowedTools "mcp__gitlab__accept_merge_request"',
+].join(' ');
+const REVIEW_AGENTS = new Set(['cursor', 'claude']);
 const MAX_DIFF_CHARS = 60_000;
 const MAX_FILE_DIFF_LINES = 200;
 const MAX_FILES = 30;
@@ -39,9 +50,8 @@ const DEFAULT_REVIEW_RULES = [
   'GitLab MR review rules (human-in-the-loop):',
   '- This file is read-once input for a review chat. Do not edit the review `.md`.',
   '- After this review handoff is consumed (read + context built), delete the root alias: `notion-review-<iid>.md` and `notion-review.md` if it points at the same MR. Leave `.notion/reviews/` archives alone.',
-  '- First explain: the problem/feature, what the MR changed, and what to pay attention to.',
-  '- Then wait for the user to ask questions. Discuss before proposing comments.',
-  '- Do NOT post to GitLab until the user explicitly asks.',
+  '- Follow the `meetric-code-review` skill (`~/.claude/skills` or `~/.cursor/skills`). Where these rules and the skill disagree, the skill wins.',
+  '- Do NOT post to GitLab until the user confirms the exact action.',
   '- Only comment when there is a real issue or a clearly better approach.',
   '- When asked to post: `notion-auto review-comment --mr-iid <iid> --body "<comment>"`',
   '- Optional inline: add `--path <file> --line <n>`.',
@@ -52,6 +62,7 @@ const DEFAULT_AUTO_REVIEW_RULES = [
   '- This file is read-once input. Do not edit the review `.md`.',
   '- After the review is finished (findings posted, or none to post), delete the root alias: `notion-review-<iid>.md` and `notion-review.md` if it points at the same MR. Leave `.notion/reviews/` archives alone.',
   '- Complete the review now. Do not wait for a human.',
+  '- Follow the `meetric-code-review` skill (`~/.claude/skills` or `~/.cursor/skills`) for the review method and comment style. Publishing is pre-authorized by GITLAB_REVIEW_AUTO_PUBLISH.',
   '- Do NOT approve, request changes, merge, or rubber-stamp.',
   '- Only post real issues or a clearly better approach.',
   '- Skip findings already covered by existing comments.',
@@ -230,8 +241,10 @@ async function loadLocalEnvValues(args, workspace, rootWorkspace) {
     'GITLAB_REVIEW_SKIP_OWN',
     'GITLAB_REVIEW_AUTO_DISPATCH',
     'GITLAB_REVIEW_AUTO_PUBLISH',
+    'GITLAB_REVIEW_AGENT',
     'GITLAB_REVIEW_AGENT_COMMAND',
     'GITLAB_REVIEW_AGENT_MODEL',
+    'GITLAB_REVIEW_CLAUDE_BIN',
     'GITLAB_REVIEW_RULES_FILE',
     'GITLAB_REVIEW_AUTO_RULES_FILE',
     'NOTION_AGENT_COMMAND',
@@ -524,9 +537,9 @@ function buildReviewHandoff({
         'Unattended review. Do not mix this with a ticket implementation chat.',
         '',
         'HARD STOP:',
-        '1) Read the MR description, existing comments, and diff below.',
-        '2) Find only real issues or a clearly better approach.',
-        '3) Post each finding now with `notion-auto review-comment`. Do not wait.',
+        '1) Follow the `meetric-code-review` skill as described in the review rules below.',
+        '2) Find only real issues, verified by the skill\'s skeptic pass.',
+        '3) Post each finding now (publishing is pre-authorized). Do not wait.',
         '4) Do not approve, merge, or post praise / LGTM.',
         '5) When finished (posted or nothing to post), delete root aliases `notion-review-<iid>.md` and `notion-review.md` if it points at this MR. Leave `.notion/reviews/` archives alone.',
       ]
@@ -534,10 +547,10 @@ function buildReviewHandoff({
         'Open a **new** Cursor Agent chat and attach this file (`@` it). Do not mix this review with a ticket implementation chat.',
         '',
         'HARD STOP:',
-        '1) Read the MR description and diff below.',
-        '2) Explain the problem/feature, what the MR changed, and what to pay attention to.',
-        '3) Wait for the user. Discuss questions back and forth.',
-        '4) Do not post a GitLab comment unless the user explicitly asks.',
+        '1) Follow the `meetric-code-review` skill as described in the review rules below.',
+        '2) Use the MR URL above as the skill\'s input. The description, comments, and diff below are a starting point only.',
+        '3) Answer the user\'s questions about the review.',
+        '4) Do not post, reply, resolve, or approve until the user confirms the exact action.',
         '5) After this handoff is consumed (read + context built), delete root aliases `notion-review-<iid>.md` and `notion-review.md` if it points at this MR. Leave `.notion/reviews/` archives alone. Remaining root `notion-review-*.md` files mean unconsumed reviews.',
       ];
 
@@ -678,6 +691,7 @@ function printUsage(mode) {
     print('  --workspace <path>');
     print('  --mr-iid <id> | --mr-url <url>');
     print('  --auto-publish true|false');
+    print('  --agent cursor|claude (default GITLAB_REVIEW_AGENT or cursor)');
     print('  --background true|false');
     print('  --dry-run true|false');
     print('');
@@ -861,6 +875,17 @@ async function resolveGitlabConfig(args, workspace) {
   }
   const rootWorkspace = await resolveRootWorkspaceFromGitOrCwd(process.cwd());
   const loadedEnv = await loadLocalEnvValues(args, process.cwd(), rootWorkspace);
+  const reviewAgent =
+    normalize(
+      getOptionalArg(
+        args,
+        'agent',
+        process.env.GITLAB_REVIEW_AGENT || loadedEnv.values.GITLAB_REVIEW_AGENT || 'cursor',
+      ),
+    ) || 'cursor';
+  if (!REVIEW_AGENTS.has(reviewAgent)) {
+    fail(`GITLAB_REVIEW_AGENT must be "cursor" or "claude" (got "${reviewAgent}").`);
+  }
   const remote = getOptionalArg(
     args,
     'remote',
@@ -925,13 +950,17 @@ async function resolveGitlabConfig(args, workspace) {
       process.env.GITLAB_REVIEW_AUTO_PUBLISH || loadedEnv.values.GITLAB_REVIEW_AUTO_PUBLISH || '',
     ),
     background: parseBoolean(getOptionalArg(args, 'background', 'false'), false),
+    reviewAgent,
     agentCommand: getOptionalArg(
       args,
       'agent-command',
       process.env.GITLAB_REVIEW_AGENT_COMMAND ||
         loadedEnv.values.GITLAB_REVIEW_AGENT_COMMAND ||
-        DEFAULT_REVIEW_AGENT_COMMAND,
+        (reviewAgent === 'claude' ? DEFAULT_CLAUDE_REVIEW_AGENT_COMMAND : DEFAULT_REVIEW_AGENT_COMMAND),
     ),
+    claudeBin: String(
+      process.env.GITLAB_REVIEW_CLAUDE_BIN || loadedEnv.values.GITLAB_REVIEW_CLAUDE_BIN || '',
+    ).trim(),
     agentModel: getOptionalArg(
       args,
       'agent-model',
@@ -983,12 +1012,71 @@ async function resolveCursorAgentCommand(configuredCommand) {
   }
 }
 
+async function isExecutableFile(filePath) {
+  try {
+    await fs.access(filePath, fsConstants.X_OK);
+    return (await fs.stat(filePath)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function compareVersionsDesc(a, b) {
+  const pa = a.split('.').map(Number);
+  const pb = b.split('.').map(Number);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
+    const diff = (pb[i] || 0) - (pa[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+async function resolveClaudeBinary(configured) {
+  if (configured) return (await isExecutableFile(configured)) ? configured : '';
+  for (const dir of String(process.env.PATH || '').split(path.delimiter).filter(Boolean)) {
+    const candidate = path.join(dir, 'claude');
+    if (await isExecutableFile(candidate)) return candidate;
+  }
+  const home = process.env.HOME || '';
+  for (const candidate of [path.join(home, '.local/bin/claude'), path.join(home, '.claude/local/claude')]) {
+    if (await isExecutableFile(candidate)) return candidate;
+  }
+  for (const extRoot of ['.cursor/extensions', '.vscode/extensions']) {
+    let names = [];
+    try {
+      names = await fs.readdir(path.join(home, extRoot));
+    } catch {
+      continue;
+    }
+    const versions = names
+      .map((name) => ({ name, version: name.match(/^anthropic\.claude-code-(\d+(?:\.\d+)*)/)?.[1] }))
+      .filter((entry) => entry.version)
+      .sort((a, b) => compareVersionsDesc(a.version, b.version));
+    for (const entry of versions) {
+      const candidate = path.join(home, extRoot, entry.name, 'resources/native-binary/claude');
+      if (await isExecutableFile(candidate)) return candidate;
+    }
+  }
+  return '';
+}
+
 async function dispatchReviewAgent(config, files) {
   const configuredCommand = await resolveCursorAgentCommand(config.agentCommand);
   if (!configuredCommand) {
     fail(
       'Dispatch requested but GITLAB_REVIEW_AGENT_COMMAND is empty. Set it in .notion.local or pass --agent-command.',
     );
+  }
+
+  let claudeBin = '';
+  if (configuredCommand.includes('$GITLAB_REVIEW_CLAUDE_BIN')) {
+    claudeBin = await resolveClaudeBinary(config.claudeBin);
+    if (!claudeBin) {
+      fail(
+        'Claude Code binary not found. Install the Claude Code CLI or extension, or set GITLAB_REVIEW_CLAUDE_BIN in .notion.local.',
+      );
+    }
+    print(`Claude Code binary: ${claudeBin}`, colors.dim);
   }
 
   let command = injectModelFlagIfNeeded(configuredCommand, config.agentModel);
@@ -1004,6 +1092,7 @@ async function dispatchReviewAgent(config, files) {
     GITLAB_REVIEW_MR_URL: String(files.url || ''),
     GITLAB_REVIEW_TOOLKIT_BIN: path.resolve(TOOLKIT_ROOT, 'bin/notion-auto.js'),
     GITLAB_REVIEW_AUTO_PUBLISH: config.autoPublish ? 'true' : 'false',
+    ...(claudeBin ? { GITLAB_REVIEW_CLAUDE_BIN: claudeBin } : {}),
   });
 
   if (config.unsetCursorApiKey && String(process.env.CURSOR_API_KEY || '').trim()) {
@@ -1012,7 +1101,9 @@ async function dispatchReviewAgent(config, files) {
       colors.dim,
     );
   }
-  if (config.agentModel) print(`Agent model: ${config.agentModel}`, colors.dim);
+  if (config.agentModel && commandStartsWithCursorAgent(command)) {
+    print(`Agent model: ${config.agentModel}`, colors.dim);
+  }
   print(`Dispatching review agent: ${command}`, colors.cyan);
 
   if (config.background) {

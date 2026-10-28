@@ -29,6 +29,12 @@ NOTION_TRIGGER_STATUS="In Progress"
 NOTION_STATUS_PROPERTY="Status"
 NOTION_ASSIGNEE_PROPERTY="Assignee"
 
+# Optional: also trigger when another status property moves into a value.
+# "Property=Status" entries separated by ";". Done/port/merge sync still use NOTION_STATUS_PROPERTY.
+# Any trigger property can start intake. A ticket already in a trigger status on one property
+# does not dispatch again when another trigger property follows.
+# NOTION_EXTRA_STATUS_TRIGGERS="Support Status=In Progress"
+
 # Comma-separated Notion user UUIDs allowed to trigger automation.
 # Find via Notion MCP notion-get-users or SETUP_GUIDE.md § 3.4.
 NOTION_ASSIGNEE_IDS="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
@@ -39,7 +45,7 @@ NOTION_POLL_INTERVAL_SECONDS="15"
 NOTION_DEDUPE_SECONDS="120"
 NOTION_SINGLE_TICKET_MODE="true"
 NOTION_CLEANUP_ON_STATUS="true"
-NOTION_CLEANUP_STATUS="Fix Deployed Dev"
+NOTION_CLEANUP_STATUS="Fix Deployed Accept"
 
 # Optional routing key scoping (uncomment if used):
 # NOTION_ROUTING_KEY_PROPERTY="Cursor Owner"
@@ -57,7 +63,9 @@ NOTION_AGENT_BRANCH_PREFIX="fix"
 NOTION_AGENT_BRANCH_PREFIX_RULES="bugs=fix,epics backlog=feat"
 NOTION_AGENT_BRANCH_INCLUDE_TICKET_ID="false"
 NOTION_AGENT_GIT_PREPARE_BRANCH="true"
-NOTION_AGENT_GIT_BASE_BRANCH="dev"
+# dev is out of use until further notice: ticket branches are cut from the latest acceptance;
+# `notion-auto done` opens one MR into acceptance.
+NOTION_AGENT_GIT_BASE_BRANCH="acceptance"
 NOTION_AGENT_GIT_REMOTE="origin"
 NOTION_AGENT_GIT_REQUIRE_CLEAN_WORKTREE="true"
 
@@ -117,15 +125,52 @@ NOTION_AGENT_RULES_FILE=".notion/agent-rules.md"
 
 # GITLAB_TOKEN="glpat-..."
 # GITLAB_PROJECT_ID="group%2Fproject"
-# GITLAB_TARGET_BRANCH="dev"
+# dev is out of use until further notice: every MR goes into acceptance.
+# GITLAB_TARGET_BRANCH="acceptance"
 # GITLAB_REMOTE="origin"
-# Required by notion-auto push: comma-separated numeric GitLab user IDs.
+# Required by notion-auto done and push: reviewers on the MR (comma-separated numeric
+# GitLab user IDs). Reviewers for this team are Goran and Stefan.
 # GITLAB_REVIEWER_IDS="12345,67890"
+# GitLab makes the token owner the MR author. With this set, done/push refuse a token
+# that belongs to anyone else (numeric GitLab user id of the author, e.g. Djordje).
+# GITLAB_MR_AUTHOR_ID="12345"
 # Optional default commit message; --message overrides it.
 # NOTION_PUSH_COMMIT_MESSAGE="Implement ticket changes"
 # Used by notion-auto done only:
-# GITLAB_AUTO_MERGE="true"
+# GitLab auto-merge stays off; mr-watch merges once the MR is approved.
+# GITLAB_AUTO_MERGE="false"
 # GITLAB_API_URL="https://gitlab.com/api/v4"
+# Ticket status set after the MR opens.
+# NOTION_DEPLOYING_STATUS="Pending Deployment Accept"
+#
+# MR watch (run by the bridge; or from cron: */5 * * * * notion-auto mr-watch --workspace <repo>).
+# done/push register the MR. Every review interval: unresolved review threads go to an agent in the
+# ticket worktree, the fixes are pushed, each thread gets a reply, fixed threads are resolved. When
+# no thread is open, a reviewer approved after the last fix, and the pipeline passed, the MR merges.
+# Every deploy interval after the merge: once GITLAB_DEPLOY_JOB_NAME succeeded in a pipeline that
+# contains the merge, the ticket gets a comment mentioning NOTION_DEPLOYED_MENTION_IDS and moves
+# to NOTION_DEPLOYED_STATUS.
+# GITLAB_MR_WATCH="false"
+# GITLAB_MR_WATCH_REVIEW_INTERVAL_SECONDS="300"
+# GITLAB_MR_WATCH_DEPLOY_INTERVAL_SECONDS="900"
+# Agent that fixes review threads: "claude" (default) or "cursor".
+# GITLAB_MR_WATCH_AGENT="claude"
+# GITLAB_MR_WATCH_MAX_FIX_ROUNDS="5"
+# GITLAB_MR_WATCH_AGENT_TIMEOUT_MINUTES="30"
+# GITLAB_MR_WATCH_RESOLVE_FIXED="true"
+# Set false to stop at "ready to merge" instead of merging.
+# GITLAB_MR_WATCH_AUTO_MERGE="true"
+# GITLAB_DEPLOY_JOB_NAME="deploy-acceptance"
+# NOTION_DEPLOYED_STATUS="Fix Deployed Accept"
+# NOTION_DEPLOYED_COMMENT="Live on acceptance"
+# Comma-separated Notion user ids to mention (Ognjen for this team).
+# NOTION_DEPLOYED_MENTION_IDS="00000000-0000-0000-0000-000000000000"
+# Optional override; $MR_WATCH_THREADS_FILE / $MR_WATCH_RESULT_FILE are set for the command:
+# GITLAB_MR_WATCH_AGENT_COMMAND='...'
+# Legacy only: --port true cherry-picks a main-based branch onto <branch>-<target>.
+# Not part of the normal flow: no dev or main ports while dev is out of use.
+# GITLAB_PORT_TARGETS="dev"
+# GITLAB_ACCEPTANCE_REVIEWER_IDS="12345,67890"
 # Merge->Notion status sync is OFF by default. Enable only if you want automatic
 # "Fix Deployed Dev" after MR merge. Sync is one-shot and never moves a ticket
 # backward (e.g. will not overwrite Fix Confirmed Accept / Prod).
@@ -133,7 +178,7 @@ NOTION_AGENT_RULES_FILE=".notion/agent-rules.md"
 # GITLAB_MERGED_NOTION_STATUS="Fix Deployed Dev"
 # GITLAB_SYNC_INTERVAL_SECONDS="30"
 # Optional pipe-separated status ladder (earliest -> latest) used to block regressions:
-# GITLAB_MERGE_SYNC_STATUS_ORDER="Not Started|In progress|Pending Deployment Dev|Fix Deployed Dev|Fix Confirmed Dev|Pending Deployment Accept|Fix Deployed Accept|Fix Confirmed Accept|Done"
+# GITLAB_MERGE_SYNC_STATUS_ORDER="Not Started|In progress|Deploying Dev|Pending Deployment Dev|Fix Deployed Dev|Fix Confirmed Dev|Pending Deployment Accept|Fix Deployed Accept|Fix Confirmed Accept|Done"
 #
 # Code review when you are assigned as a GitLab reviewer.
 # Off by default. When enabled, the bridge writes @notion-review-<iid>.md.
@@ -141,9 +186,14 @@ NOTION_AGENT_RULES_FILE=".notion/agent-rules.md"
 #   notion-auto review-comment --mr-iid <id> --body "..."
 # GITLAB_REVIEW_ON_ASSIGN="false"
 # GITLAB_REVIEW_SKIP_OWN="true"
-# Set both of these to have cursor-agent review and post comments unattended:
+# Set both of these to have an agent review and post comments unattended:
 # GITLAB_REVIEW_AUTO_DISPATCH="false"
 # GITLAB_REVIEW_AUTO_PUBLISH="false"
+# Which agent runs unattended reviews: "cursor" (cursor-agent) or "claude" (Claude Code).
+# Claude Code needs GitLab + Notion MCP added and authenticated (`claude mcp add`, then /mcp).
+# GITLAB_REVIEW_AGENT="cursor"
+# Optional if the claude binary is not found automatically (PATH, ~/.local/bin, editor extension):
+# GITLAB_REVIEW_CLAUDE_BIN="/path/to/claude"
 # Optional if /user lookup is wrong:
 # GITLAB_REVIEW_USER_ID="12345"
 # Optional overrides:

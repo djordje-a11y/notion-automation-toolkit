@@ -5,21 +5,38 @@
  * End-of-task helper:
  * - verifies git state
  * - pushes current branch (git push -u origin HEAD when branch has no remote)
- * - opens GitLab MR toward target branch (default: dev)
- * - fills MR description with ticket context, solution (commits), and Notion link
- * - enables GitLab auto-merge (merge when pipeline succeeds)
+ * - checks the branch was cut from the target branch (GITLAB_TARGET_BRANCH)
+ * - opens GitLab MR toward the target branch, creator as assignee, GITLAB_REVIEWER_IDS
+ *   as reviewers; GITLAB_MR_AUTHOR_ID pins who may create it (the token's user is the author)
+ * - title/description come from the meetric-mr-create skill (--mr-title, --mr-description-file)
+ * - sets the Notion ticket status (NOTION_DEPLOYING_STATUS)
+ * - registers the MR with `notion-auto mr-watch` when GITLAB_MR_WATCH=true
+ * - with --port: ports the commits to every GITLAB_PORT_TARGETS branch instead; a
+ *   branch cut from one of those targets gets a direct MR there, the rest are ported
  */
 
 import process from 'process';
 import path from 'path';
 import { spawn } from 'child_process';
 import fs from 'fs/promises';
-import { buildTicketAwareMrDescription } from './notion-mr-description.js';
+import { resolveMrDescriptionArg, resolveTicketContext } from './notion-mr-description.js';
+import { registerWatchedMr } from './notion-mr-watch.js';
+import {
+  DEFAULT_BASE_BRANCH,
+  assertPortableSourceBranch,
+  detectBaseBranch,
+  fetchBranches,
+  parsePortTargets,
+  parseReviewerIds,
+  printPortSummary,
+  runPort,
+  updateNotionStatus,
+} from './notion-port.js';
 
 const DEFAULT_GIT_REMOTE = 'origin';
-const DEFAULT_TARGET_BRANCH = 'dev';
+const DEFAULT_TARGET_BRANCH = 'acceptance';
 const DEFAULT_GITLAB_API_URL = 'https://gitlab.com/api/v4';
-const DEFAULT_AUTO_MERGE = true;
+const DEFAULT_AUTO_MERGE = false;
 const DEFAULT_LOCAL_ENV_FILES = ['.notion.local', '.env.local', 'scripts/.notion.local'];
 
 const colors = {
@@ -185,7 +202,20 @@ async function loadLocalEnvValues(args, workspace, rootWorkspace) {
     'GITLAB_TARGET_BRANCH',
     'GITLAB_REMOTE',
     'GITLAB_AUTO_MERGE',
+    'GITLAB_PORT',
+    'GITLAB_PORT_ACCEPTANCE',
+    'GITLAB_PORT_TARGETS',
+    'GITLAB_ACCEPTANCE_REVIEWER_IDS',
+    'GITLAB_REVIEWER_IDS',
     'NOTION_AGENT_GIT_REMOTE',
+    'NOTION_AGENT_GIT_BASE_BRANCH',
+    'NOTION_API_TOKEN',
+    'NOTION_API_URL',
+    'NOTION_API_VERSION',
+    'NOTION_STATUS_PROPERTY',
+    'NOTION_DEPLOYING_STATUS',
+    'GITLAB_MR_AUTHOR_ID',
+    'GITLAB_MR_WATCH',
   ];
   const values = {};
   let source = '';
@@ -312,29 +342,22 @@ async function gitlabRequest(config, endpointPath, { method = 'GET', body = null
   return payload || {};
 }
 
-async function resolveMrCopy(config, currentBranch) {
-  return buildTicketAwareMrDescription({
-    workspace: config.workspace,
-    rootWorkspace: config.rootWorkspace,
-    branch: currentBranch,
-    remote: config.remote,
-    targetBranch: config.targetBranch,
-    runGit,
-  });
+async function resolveGitlabCurrentUserId(config) {
+  const me = await gitlabRequest(config, '/user');
+  const id = Number(me?.id || 0);
+  if (!id) fail('Could not resolve the GitLab user to assign as MR assignee.');
+  return id;
 }
 
-function printMrDescriptionPreview(description, { dryRun = false } = {}) {
-  const label = dryRun ? '[dry-run] MR description:' : 'MR description:';
-  const color = dryRun ? colors.yellow : colors.dim;
-  const text = String(description || '').trim();
-  if (!text) {
-    print(`${label} (empty)`, colors.dim);
-    return;
+async function assertMrAuthor(config) {
+  const me = await gitlabRequest(config, '/user');
+  if (config.mrAuthorId && Number(me?.id) !== config.mrAuthorId) {
+    fail(
+      `GITLAB_TOKEN belongs to ${me?.username || 'another user'}, but GITLAB_MR_AUTHOR_ID is ${config.mrAuthorId}. ` +
+        'GitLab makes the token owner the MR author; use the author\'s token.',
+    );
   }
-  print(label, color);
-  for (const line of text.split(/\r?\n/)) {
-    print(`  ${line}`, colors.dim);
-  }
+  return me;
 }
 
 const AUTO_MERGE_MAX_RETRIES = 4;
@@ -382,10 +405,21 @@ function printUsage() {
   print('Options:');
   print('  --workspace <path>');
   print(`  --remote <name> (default ${DEFAULT_GIT_REMOTE})`);
-  print(`  --target-branch <name> (default ${DEFAULT_TARGET_BRANCH})`);
+  print(`  --target-branch <name> (default ${DEFAULT_TARGET_BRANCH}; ignored with --port)`);
+  print('  --reviewer-ids "<id,id,...>" (reviewers on the MR to the target branch)');
+  print('  --port true|false (alias: --port-acceptance)');
+  print(`  --base-branch <name> (preferred base; default ${DEFAULT_BASE_BRANCH})`);
+  print('  --port-targets "<branch,branch>" (default acceptance,dev)');
+  print('  --acceptance-reviewer-ids "<id,id,...>" (reviewers on every port MR)');
+  print('  --accept-port-as-is true|false');
+  print('  --set-status "<value>" (default "Pending Deployment Accept"; "none" skips the status change)');
+  print('  --page-id <notion-page-id>');
+  print('  --status-property "<name>" (default Status)');
   print('  --env-file <path>');
-  print('  --mr-title "<title>"');
+  print('  --mr-title "<title>" (required for a new MR; write it with the meetric-mr-create skill)');
   print('  --mr-description "<text>"');
+  print('  --mr-description-file <path> (required for a new MR unless --mr-description; Markdown file)');
+  print('  --watch true|false (default GITLAB_MR_WATCH; hand the MR to notion-auto mr-watch)');
   print(`  --auto-merge true|false (default ${DEFAULT_AUTO_MERGE ? 'true' : 'false'})`);
   print('  --push-only true|false');
   print('  --dry-run true|false');
@@ -394,8 +428,16 @@ function printUsage() {
   print('Env:');
   print('  GITLAB_TOKEN (required unless --push-only=true or --dry-run=true)');
   print(`  GITLAB_TARGET_BRANCH (optional; default ${DEFAULT_TARGET_BRANCH})`);
+  print('  GITLAB_REVIEWER_IDS (required unless --push-only; fallback GITLAB_ACCEPTANCE_REVIEWER_IDS)');
   print(`  GITLAB_REMOTE (optional; default ${DEFAULT_GIT_REMOTE})`);
-  print(`  GITLAB_AUTO_MERGE (optional; default ${DEFAULT_AUTO_MERGE ? 'true' : 'false'})`);
+  print(`  GITLAB_AUTO_MERGE (optional; default ${DEFAULT_AUTO_MERGE ? 'true' : 'false'}; dev MR only)`);
+  print('  GITLAB_PORT (optional; default false)');
+  print('  GITLAB_PORT_TARGETS (optional; default acceptance,dev)');
+  print(`  NOTION_AGENT_GIT_BASE_BRANCH (optional; preferred base, default ${DEFAULT_BASE_BRANCH})`);
+  print('  GITLAB_ACCEPTANCE_REVIEWER_IDS (required when porting; reviewers on every port MR)');
+  print('  NOTION_DEPLOYING_STATUS (optional; default "Pending Deployment Accept")');
+  print('  GITLAB_MR_AUTHOR_ID (optional; refuse to open the MR when the token belongs to someone else)');
+  print('  GITLAB_MR_WATCH (optional; default false)');
   print('  GITLAB_PROJECT_ID (optional; fallback uses remote URL path)');
   print('  GITLAB_API_URL (optional; fallback inferred from remote, then gitlab.com)');
   print('');
@@ -441,7 +483,81 @@ async function main(argv = process.argv) {
         DEFAULT_TARGET_BRANCH,
     ),
     mrTitle: getOptionalArg(args, 'mr-title'),
-    mrDescription: getOptionalArg(args, 'mr-description'),
+    mrDescription: await resolveMrDescriptionArg(
+      getOptionalArg(args, 'mr-description'),
+      getOptionalArg(args, 'mr-description-file'),
+    ),
+    port: parseBoolean(
+      getOptionalArg(
+        args,
+        'port',
+        getOptionalArg(
+          args,
+          'port-acceptance',
+          process.env.GITLAB_PORT ||
+            loadedEnv.values.GITLAB_PORT ||
+            process.env.GITLAB_PORT_ACCEPTANCE ||
+            loadedEnv.values.GITLAB_PORT_ACCEPTANCE ||
+            'false',
+        ),
+      ),
+      false,
+    ),
+    preferredBaseBranch: getOptionalArg(
+      args,
+      'base-branch',
+      process.env.NOTION_AGENT_GIT_BASE_BRANCH ||
+        loadedEnv.values.NOTION_AGENT_GIT_BASE_BRANCH ||
+        DEFAULT_BASE_BRANCH,
+    ),
+    portTargets: parsePortTargets(
+      getOptionalArg(
+        args,
+        'port-targets',
+        process.env.GITLAB_PORT_TARGETS || loadedEnv.values.GITLAB_PORT_TARGETS || '',
+      ),
+    ),
+    acceptanceReviewerIds: parseReviewerIds(
+      getOptionalArg(
+        args,
+        'acceptance-reviewer-ids',
+        process.env.GITLAB_ACCEPTANCE_REVIEWER_IDS ||
+          loadedEnv.values.GITLAB_ACCEPTANCE_REVIEWER_IDS ||
+          '',
+      ),
+    ),
+    acceptPortAsIs: parseBoolean(getOptionalArg(args, 'accept-port-as-is', 'false'), false),
+    setStatus: getOptionalArg(
+      args,
+      'set-status',
+      process.env.NOTION_DEPLOYING_STATUS || loadedEnv.values.NOTION_DEPLOYING_STATUS || 'Pending Deployment Accept',
+    ),
+    reviewerIds: parseReviewerIds(
+      getOptionalArg(
+        args,
+        'reviewer-ids',
+        process.env.GITLAB_REVIEWER_IDS ||
+          loadedEnv.values.GITLAB_REVIEWER_IDS ||
+          process.env.GITLAB_ACCEPTANCE_REVIEWER_IDS ||
+          loadedEnv.values.GITLAB_ACCEPTANCE_REVIEWER_IDS ||
+          '',
+      ),
+    ),
+    pageId: getOptionalArg(args, 'page-id'),
+    statusPropertyName: getOptionalArg(
+      args,
+      'status-property',
+      process.env.NOTION_STATUS_PROPERTY || loadedEnv.values.NOTION_STATUS_PROPERTY || 'Status',
+    ),
+    notionToken: String(process.env.NOTION_API_TOKEN || loadedEnv.values.NOTION_API_TOKEN || '').trim(),
+    notionApiUrl: String(
+      process.env.NOTION_API_URL || loadedEnv.values.NOTION_API_URL || 'https://api.notion.com/v1',
+    )
+      .trim()
+      .replace(/\/$/, ''),
+    notionApiVersion: String(
+      process.env.NOTION_API_VERSION || loadedEnv.values.NOTION_API_VERSION || '2022-06-28',
+    ).trim(),
     autoMerge: parseBoolean(
       getOptionalArg(
         args,
@@ -452,6 +568,11 @@ async function main(argv = process.argv) {
       ),
       DEFAULT_AUTO_MERGE,
     ),
+    mrAuthorId: Number(process.env.GITLAB_MR_AUTHOR_ID || loadedEnv.values.GITLAB_MR_AUTHOR_ID || 0) || 0,
+    watch: parseBoolean(
+      getOptionalArg(args, 'watch', process.env.GITLAB_MR_WATCH || loadedEnv.values.GITLAB_MR_WATCH || 'false'),
+      false,
+    ),
     pushOnly: parseBoolean(getOptionalArg(args, 'push-only', 'false'), false),
     dryRun: parseBoolean(getOptionalArg(args, 'dry-run', 'false'), false),
     json: parseBoolean(getOptionalArg(args, 'json', 'false'), false),
@@ -461,6 +582,8 @@ async function main(argv = process.argv) {
     ).trim(),
     gitlabApiUrl: String(process.env.GITLAB_API_URL || loadedEnv.values.GITLAB_API_URL || '').trim(),
   };
+
+  if (normalize(config.setStatus) === 'none') config.setStatus = '';
 
   await runGit(['rev-parse', '--is-inside-work-tree'], config.workspace);
   const currentBranch = await runGit(['rev-parse', '--abbrev-ref', 'HEAD'], config.workspace);
@@ -473,9 +596,99 @@ async function main(argv = process.argv) {
     fail('Working tree is not clean. Commit/stash changes before running notion-auto done.');
   }
 
+  let baseBranch = '';
+  let portTargets = [];
+  let openDirectMr = true;
+  if (config.port) {
+    if (config.pushOnly) {
+      fail('Cannot combine --push-only with --port.');
+    }
+    assertPortableSourceBranch(currentBranch, config.portTargets);
+    if (config.acceptanceReviewerIds.length === 0) {
+      fail(
+        'GITLAB_ACCEPTANCE_REVIEWER_IDS is required when --port is set. Use the GitLab user IDs for the reviewers.',
+      );
+    }
+    if (!config.dryRun && !config.notionToken) {
+      fail('NOTION_API_TOKEN is required to set the ticket status after the port MRs are opened.');
+    }
+    await fetchBranches(config.workspace, config.remote, [
+      config.preferredBaseBranch,
+      ...config.portTargets,
+    ]);
+    baseBranch = await detectBaseBranch({
+      workspace: config.workspace,
+      remote: config.remote,
+      candidates: [config.preferredBaseBranch, ...config.portTargets],
+    });
+    openDirectMr = config.portTargets.includes(baseBranch);
+    if (openDirectMr) config.targetBranch = baseBranch;
+    portTargets = config.portTargets.filter((target) => target !== baseBranch);
+    if (!config.dryRun && !config.pageId) {
+      const ticket = await resolveTicketContext({
+        workspace: config.workspace,
+        rootWorkspace: config.rootWorkspace,
+        branch: currentBranch,
+        worktreePath: config.workspace,
+      });
+      config.pageId = String(ticket?.pageId || '').trim();
+      if (!config.pageId) {
+        fail(
+          'Could not resolve the Notion page id for this branch. Re-run with --page-id <notion-page-id>.',
+        );
+      }
+    }
+  } else if (!config.pushOnly) {
+    if (config.reviewerIds.length === 0) {
+      fail(
+        'GITLAB_REVIEWER_IDS is required to assign reviewers on the MR. Use the GitLab user IDs for the reviewers.',
+      );
+    }
+    // Ticket branches are cut from the target; a branch cut from another long-lived
+    // branch would drag its history into the MR.
+    const baseCandidates = [...new Set([config.targetBranch, 'dev', 'main', 'acceptance'])];
+    try {
+      await fetchBranches(config.workspace, config.remote, baseCandidates);
+    } catch {
+      await fetchBranches(config.workspace, config.remote, [config.targetBranch]);
+    }
+    baseBranch = await detectBaseBranch({
+      workspace: config.workspace,
+      remote: config.remote,
+      candidates: baseCandidates,
+    });
+    if (baseBranch !== config.targetBranch) {
+      fail(
+        `Branch '${currentBranch}' was cut from ${baseBranch}, not ${config.targetBranch}. ` +
+          `Ticket branches must be cut from the latest ${config.targetBranch}. ` +
+          `Cut a new branch from ${config.remote}/${config.targetBranch} and cherry-pick the ticket commits onto it.`,
+      );
+    }
+    if (config.setStatus && !config.dryRun) {
+      if (!config.notionToken) {
+        fail('NOTION_API_TOKEN is required to set the ticket status after the MR is opened (or pass --set-status none).');
+      }
+      if (!config.pageId) {
+        const ticket = await resolveTicketContext({
+          workspace: config.workspace,
+          rootWorkspace: config.rootWorkspace,
+          branch: currentBranch,
+          worktreePath: config.workspace,
+        });
+        config.pageId = String(ticket?.pageId || '').trim();
+        if (!config.pageId) {
+          fail(
+            'Could not resolve the Notion page id for this branch. Re-run with --page-id <notion-page-id> (or --set-status none).',
+          );
+        }
+      }
+    }
+  }
+
   const remoteUrl = await runGit(['remote', 'get-url', config.remote], config.workspace);
   const gitlabApiUrlInferred = inferGitlabApiUrl(remoteUrl);
   config.gitlabApiUrl = config.gitlabApiUrl || gitlabApiUrlInferred;
+  if (!config.pushOnly && config.gitlabToken) await assertMrAuthor(config);
 
   const remoteBranchExistsOutput = await runGit(
     ['ls-remote', '--heads', config.remote, currentBranch],
@@ -492,12 +705,14 @@ async function main(argv = process.argv) {
     if (!Number.isFinite(aheadCount)) aheadCount = 0;
   }
 
-  const willPush = !remoteBranchExists || aheadCount > 0;
-  const pushCommand = !remoteBranchExists
-    ? `git push -u ${config.remote} HEAD`
-    : aheadCount > 0
-      ? `git push ${config.remote} HEAD`
-      : '(skip push: remote branch up to date)';
+  const willPush = openDirectMr && (!remoteBranchExists || aheadCount > 0);
+  const pushCommand = !openDirectMr
+    ? `(skip push: cut from ${baseBranch}; delivered through port MRs)`
+    : !remoteBranchExists
+      ? `git push -u ${config.remote} HEAD`
+      : aheadCount > 0
+        ? `git push ${config.remote} HEAD`
+        : '(skip push: remote branch up to date)';
 
   let mrUrl = '';
   let mrCreated = false;
@@ -518,7 +733,7 @@ async function main(argv = process.argv) {
     }
   }
 
-  if (!config.pushOnly) {
+  if (!config.pushOnly && openDirectMr) {
     if (!config.gitlabToken && !config.dryRun) {
       fail('GITLAB_TOKEN is required to create merge requests (or use --push-only true).');
     }
@@ -532,22 +747,29 @@ async function main(argv = process.argv) {
       );
     }
 
-    const generated = config.mrTitle && config.mrDescription
-      ? null
-      : await resolveMrCopy(config, currentBranch);
-    const title = config.mrTitle || generated?.title || `${currentBranch} -> ${config.targetBranch}`;
-    const description = config.mrDescription || generated?.description || '';
+    const title = config.mrTitle;
+    const description = config.mrDescription;
+    const missingMrCopy = !title || !description;
+    const mrCopyHint =
+      'A new MR needs the title and description written with the meetric-mr-create skill: ' +
+      'pass --mr-title "<title>" --mr-description-file .notion/mr-description.md.';
 
     if (config.dryRun) {
       print(
         `[dry-run] MR create: source=${currentBranch} target=${config.targetBranch} title="${title}"`,
         colors.yellow,
       );
-      if (!config.mrDescription) printMrDescriptionPreview(description, { dryRun: true });
+      if (!config.port) {
+        print(
+          `[dry-run] MR assignee=creator; reviewers=${config.reviewerIds.join(',')}`,
+          colors.yellow,
+        );
+      }
+      if (missingMrCopy) print(`[dry-run] ${mrCopyHint}`, colors.yellow);
       if (config.autoMerge) {
         print('[dry-run] MR auto-merge: enable when pipeline succeeds', colors.yellow);
       } else {
-        print('[dry-run] MR auto-merge: skipped (--auto-merge false)', colors.dim);
+        print('[dry-run] MR auto-merge: off', colors.dim);
       }
     } else {
       const existing = await gitlabRequest(
@@ -561,7 +783,20 @@ async function main(argv = process.argv) {
       if (existingList.length > 0) {
         mrUrl = String(existingList[0]?.web_url || '').trim();
         mrIid = Number(existingList[0]?.iid || 0) || null;
+        const authorId = Number(existingList[0]?.author?.id || 0);
+        const updateBody = {
+          ...(authorId ? { assignee_ids: [authorId] } : {}),
+          ...(!config.port ? { reviewer_ids: config.reviewerIds } : {}),
+        };
+        if (mrIid && Object.keys(updateBody).length > 0) {
+          await gitlabRequest(config, `/projects/${projectRef}/merge_requests/${mrIid}`, {
+            method: 'PUT',
+            body: updateBody,
+          });
+        }
       } else {
+        if (missingMrCopy) fail(`Branch pushed, no MR opened. ${mrCopyHint}`);
+        const creatorId = await resolveGitlabCurrentUserId(config);
         const created = await gitlabRequest(config, `/projects/${projectRef}/merge_requests`, {
           method: 'POST',
           body: {
@@ -569,6 +804,8 @@ async function main(argv = process.argv) {
             target_branch: config.targetBranch,
             title,
             description,
+            assignee_ids: [creatorId],
+            ...(!config.port ? { reviewer_ids: config.reviewerIds } : {}),
             remove_source_branch: false,
           },
         });
@@ -602,6 +839,79 @@ async function main(argv = process.argv) {
     }
   }
 
+  let watchEntry = null;
+  if (config.watch && !config.dryRun && !config.pushOnly && openDirectMr && mrIid) {
+    if (!config.pageId) {
+      const ticket = await resolveTicketContext({
+        workspace: config.workspace,
+        rootWorkspace: config.rootWorkspace,
+        branch: currentBranch,
+        worktreePath: config.workspace,
+      });
+      config.pageId = String(ticket?.pageId || '').trim();
+    }
+    watchEntry = await registerWatchedMr(config.rootWorkspace, {
+      iid: mrIid,
+      url: mrUrl,
+      branch: currentBranch,
+      targetBranch: config.targetBranch,
+      pageId: config.pageId,
+      worktreePath: config.workspace,
+    });
+  }
+
+  let portResult = null;
+  if (config.port) {
+    if (!config.dryRun && mrUrl) {
+      print(`${config.targetBranch} MR: ${mrUrl}`, colors.green);
+    }
+    try {
+      portResult = await runPort({
+        workspace: config.workspace,
+        rootWorkspace: config.rootWorkspace,
+        sourceBranch: currentBranch,
+        remote: config.remote,
+        baseBranch,
+        targets: portTargets,
+        reviewerIds: config.acceptanceReviewerIds,
+        setStatus: config.setStatus,
+        pageId: config.pageId,
+        statusPropertyName: config.statusPropertyName,
+        acceptPortAsIs: config.acceptPortAsIs,
+        mrTitle: config.mrTitle,
+        mrDescription: config.mrDescription,
+        gitlabToken: config.gitlabToken,
+        gitlabProjectId: config.gitlabProjectId,
+        gitlabApiUrl: config.gitlabApiUrl,
+        notionToken: config.notionToken,
+        notionApiUrl: config.notionApiUrl,
+        notionApiVersion: config.notionApiVersion,
+        dryRun: config.dryRun,
+      });
+    } catch (error) {
+      const prefix =
+        !config.dryRun && mrUrl ? `${config.targetBranch} MR is open (${mrUrl}). ` : '';
+      fail(`${prefix}${error?.message || error}`);
+    }
+  }
+
+  let statusResult = null;
+  if (!config.port && !config.pushOnly && config.setStatus) {
+    if (config.dryRun) {
+      print(
+        `[dry-run] Notion status: ${config.setStatus} (page ${config.pageId || 'resolved from branch'})`,
+        colors.yellow,
+      );
+    } else {
+      try {
+        statusResult = await updateNotionStatus(config);
+      } catch (error) {
+        const prefix = mrUrl ? `${config.targetBranch} MR is open (${mrUrl}). ` : '';
+        fail(`${prefix}${error?.message || error}`);
+      }
+    }
+  }
+
   const output = {
     workspace: config.workspace,
     branch: currentBranch,
@@ -610,7 +920,8 @@ async function main(argv = process.argv) {
     aheadCount,
     pushed: config.dryRun ? null : willPush,
     pushCommand,
-    targetBranch: config.targetBranch,
+    baseBranch: baseBranch || null,
+    targetBranch: openDirectMr ? config.targetBranch : null,
     pushOnly: config.pushOnly,
     autoMerge: config.pushOnly ? null : config.autoMerge,
     autoMergeEnabled:
@@ -621,6 +932,12 @@ async function main(argv = process.argv) {
     mrCreated: config.pushOnly ? null : config.dryRun ? null : mrCreated,
     mrIid: config.pushOnly ? null : mrIid,
     mrUrl: config.pushOnly ? null : mrUrl || null,
+    reviewerIds: config.pushOnly || config.port ? null : config.reviewerIds,
+    pageId: config.pageId || null,
+    statusValue: config.port || config.pushOnly ? null : config.setStatus || null,
+    statusUpdated: statusResult ? statusResult.updated : null,
+    watched: watchEntry ? true : null,
+    port: portResult,
   };
 
   if (config.json) {
@@ -631,9 +948,14 @@ async function main(argv = process.argv) {
 
   print(`workspace: ${output.workspace}`, colors.dim);
   if (config.envSource) print(`env source: ${config.envSource}`, colors.dim);
-  print(`branch: ${output.branch}`, colors.green);
+  print(
+    baseBranch ? `branch: ${output.branch} (cut from ${baseBranch})` : `branch: ${output.branch}`,
+    colors.green,
+  );
   print(`push: ${output.pushCommand}`, output.pushed ? colors.green : colors.dim);
-  if (!config.pushOnly) {
+  if (!openDirectMr) {
+    print(`MR to ${baseBranch}: skipped (ticket branches cut from ${baseBranch} ship through ports)`, colors.dim);
+  } else if (!config.pushOnly) {
     if (config.dryRun) {
       print('MR: dry-run preview complete', colors.yellow);
     } else if (output.mrUrl) {
@@ -641,9 +963,12 @@ async function main(argv = process.argv) {
     } else {
       print('MR: created but URL missing from API response', colors.yellow);
     }
+    if (!config.port) {
+      print(`Reviewers: ${config.reviewerIds.join(', ')} (assignee: MR creator)`, colors.dim);
+    }
     if (!config.dryRun) {
       if (!config.autoMerge) {
-        print('Auto-merge: skipped (--auto-merge false)', colors.dim);
+        print('Auto-merge: off', colors.dim);
       } else if (autoMergeEnabled) {
         print('Auto-merge: enabled (when pipeline succeeds)', colors.green);
       } else {
@@ -656,6 +981,22 @@ async function main(argv = process.argv) {
   } else {
     print('MR: skipped (--push-only true)', colors.dim);
   }
+  if (statusResult) {
+    print(
+      statusResult.updated
+        ? `Notion status: ${config.setStatus}`
+        : `Notion status: ${config.setStatus} (${statusResult.reason || 'unchanged'})`,
+      statusResult.updated ? colors.green : colors.dim,
+    );
+  }
+  if (watchEntry) {
+    print(
+      `Watching MR !${watchEntry.iid}: review threads get fixed automatically, the MR merges once approved, ` +
+        'and the ticket is updated after the deploy.',
+      colors.dim,
+    );
+  }
+  if (portResult) printPortSummary(portResult);
   return 0;
 }
 

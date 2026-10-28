@@ -23,20 +23,56 @@ Model usage (token cost control):
   - GitLab MR/pipeline status checks (not merge-conflict resolution)
 - Do NOT use premium thinking models for repetitive Notion/GitLab fetches.
 
-Completion and handoff rules (mandatory when user asks to commit):
-- Do not hardcode personal names/emails in shared rules or ticket comments.
+Completion and handoff rules (mandatory when user asks to commit or ship):
+- Do not hardcode personal names/emails in ticket comments. Reviewers are assigned by id from `GITLAB_REVIEWER_IDS` (this team: Goran and Stefan). Do not type reviewer names into the MR or the ticket.
 - Use custom signing/author commit command only when user explicitly asks for it.
 - If user does not explicitly request custom signing/author, use normal commit flow (`git commit -m "<message>"`).
 - Write a meaningful commit message:
   - use `fix|feat|chore` style subject
   - state user-visible outcome and why
   - avoid vague messages like "update" or "changes"
-  - `notion-auto done` / `notion-auto push` use these commit messages as the MR "Solution" section, plus Notion ticket context and link
 - Staged-first closeout workflow:
   - User reviews and stages intended files, then tells agent that changes are staged.
-  - On command `staged push` (or equivalent intent), agent must:
+  - On command `staged push` (or equivalent intent to ship), agent must:
     1) verify staged diff is not empty
     2) commit staged changes only (do not auto-add unrelated files)
-    3) push branch (`git push -u origin HEAD` if no upstream, else `git push origin HEAD`)
-    4) post Notion update using toolkit command:
-       `notion-auto done`
+    3) ship to `acceptance` with `notion-auto done` (see delivery rules)
+
+MR title and description rules (mandatory for every MR you open):
+- The toolkit no longer writes MR text. `notion-auto done` and `notion-auto push` refuse to open a new MR without `--mr-title` and a description.
+- Write both with the `meetric-mr-create` skill. Before writing, read its `SKILL.md` (`~/.claude/skills/meetric-mr-create/` in Claude Code, `~/.cursor/skills/meetric-mr-create/` in Cursor), its `references/mr-description-style.md`, and the shared references it lists. If the skill is missing, stop and ask the user to install it from the `meetric-ai-skills` repo (`./scripts/install.sh`).
+- Follow the skill for the title format, the sections for the MR type, and its honesty rules. The target branch is `acceptance`.
+- Write the description to `.notion/mr-description.md` (git-ignored, so the worktree stays clean), then show the user the exact title and description and wait for confirmation before shipping.
+- In this workflow `notion-auto done` replaces the skill's MCP create step and its "never push" rule, because the user asked to ship. Do not add a `Draft:` prefix unless the user asks: these MRs go straight to reviewers.
+
+Branching rules (mandatory; `dev` is out of use until further notice):
+- NEVER push directly to `dev`, `acceptance`, or `main`. These are protected branches. All changes go through MRs only.
+- Never commit on `dev`, `acceptance`, or `main`.
+- Always cut the ticket branch from the latest `acceptance`. All work is done on the current state of `acceptance`.
+- Branch name is the usual prefix plus slug (`fix/...`, `feat/...`, `chore/...`). Do not put the ticket id in the branch name unless explicitly requested.
+- If intake already prepared that branch, confirm it was cut from the latest `origin/acceptance` before editing.
+- If you create the branch yourself: `git fetch origin acceptance`, then `git checkout -b <prefix>/<slug> origin/acceptance`.
+
+Delivery rules (mandatory once the user asks to commit or ship):
+- Open exactly one MR, into `acceptance`. No MR into `dev` or `main`, no port branches, and do not use `--port`.
+- From the acceptance-based ticket branch, with a clean working tree, run:
+
+  `notion-auto done --mr-title "<title>" --mr-description-file .notion/mr-description.md`
+
+  That command:
+  1) checks the branch was cut from `acceptance` (it refuses branches cut from `dev` or `main`)
+  2) checks the GitLab token belongs to the MR author (Djordje); GitLab makes the token owner the author
+  3) pushes the branch
+  4) opens (or reuses) one MR into `acceptance`
+  5) sets the MR creator as Assignee and assigns the reviewers in `GITLAB_REVIEWER_IDS` (Goran and Stefan)
+  6) sets the Notion ticket status to `Pending Deployment Accept`
+  7) hands the MR to `notion-auto mr-watch`
+- After that, `mr-watch` (run by the bridge) owns the MR:
+  - every 5 minutes it sends unresolved review threads to an agent in the ticket worktree, pushes the fixes, replies on each thread, and resolves the fixed ones
+  - when no thread is open, a reviewer approved after the last automatic fix, and the pipeline passed, it merges the MR
+  - every 15 minutes after the merge it checks the `acceptance` deploy; once `deploy-acceptance` succeeded it comments "Live on acceptance" on the ticket tagging Ognjen and sets the status to `Fix Deployed Accept`
+- Do not merge the MR yourself, do not enable GitLab auto-merge, and do not post the deploy comment yourself.
+- Do not assign reviewers yourself. If the command fails because `GITLAB_REVIEWER_IDS` is missing, ask for Goran and Stefan's numeric GitLab user IDs and add them to `.notion.local`.
+- If the command refuses the branch because it was cut from `dev` or `main`, stop and tell the user. Do not rebase it on your own.
+- If the MR has merge conflicts with `acceptance`, merge the latest `origin/acceptance` into the ticket branch, resolve the conflicts there, and push. The same MR stays open and watched.
+- Do not post a separate Notion comment unless the user asks. The status changes are part of `notion-auto done` and `mr-watch`.

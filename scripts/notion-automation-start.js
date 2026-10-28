@@ -199,6 +199,7 @@ async function loadNotionEnvValues(args) {
     'NOTION_ENV_FILE',
     'NOTION_TRIGGER_STATUS',
     'NOTION_STATUS_PROPERTY',
+    'NOTION_EXTRA_STATUS_TRIGGERS',
     'NOTION_ASSIGNEE_PROPERTY',
     'NOTION_ASSIGNEE_IDS',
     'NOTION_AGENT_RULES_FILE',
@@ -411,6 +412,20 @@ function buildRuntimeConfig(args, envValues, envFile) {
     statusPropertyName: String(
       process.env.NOTION_STATUS_PROPERTY || envValues.NOTION_STATUS_PROPERTY || 'Status',
     ).trim(),
+    extraStatusTriggers: String(
+      process.env.NOTION_EXTRA_STATUS_TRIGGERS || envValues.NOTION_EXTRA_STATUS_TRIGGERS || '',
+    )
+      .split(/[;\n]/)
+      .map((entry) => entry.trim())
+      .filter(Boolean)
+      .map((entry) => {
+        const separatorIndex = entry.indexOf('=');
+        return {
+          raw: entry,
+          propertyName: separatorIndex > 0 ? entry.slice(0, separatorIndex).trim() : '',
+          status: separatorIndex > 0 ? entry.slice(separatorIndex + 1).trim() : '',
+        };
+      }),
     assigneePropertyName: String(
       process.env.NOTION_ASSIGNEE_PROPERTY || envValues.NOTION_ASSIGNEE_PROPERTY || 'Assignee',
     ).trim(),
@@ -422,7 +437,7 @@ function buildRuntimeConfig(args, envValues, envFile) {
       process.env.NOTION_AGENT_RULES_FILE || envValues.NOTION_AGENT_RULES_FILE || '.notion/agent-rules.md',
     ).trim(),
     gitBaseBranch: String(
-      process.env.NOTION_AGENT_GIT_BASE_BRANCH || envValues.NOTION_AGENT_GIT_BASE_BRANCH || 'dev',
+      process.env.NOTION_AGENT_GIT_BASE_BRANCH || envValues.NOTION_AGENT_GIT_BASE_BRANCH || 'acceptance',
     ).trim(),
     gitlabToken: String(process.env.GITLAB_TOKEN || envValues.GITLAB_TOKEN || '').trim(),
     skipLiveCheck: parseBoolean(getOptionalArg(args, 'skip-live-check'), false),
@@ -612,6 +627,16 @@ async function validateExtendedRequirements(config) {
       ok: false,
       required: true,
       message: 'Missing trigger status value',
+    });
+  }
+
+  for (const trigger of config.extraStatusTriggers) {
+    if (trigger.propertyName && trigger.status) continue;
+    items.push({
+      key: 'NOTION_EXTRA_STATUS_TRIGGERS',
+      ok: false,
+      required: true,
+      message: `Invalid entry '${trigger.raw}'. Use "Property=Status" separated by ";"`,
     });
   }
 
@@ -823,6 +848,42 @@ async function validateExtendedRequirements(config) {
         });
       }
     }
+  }
+
+  for (const trigger of config.extraStatusTriggers) {
+    if (!trigger.propertyName || !trigger.status) continue;
+    const triggerSchema = schemaProperties[trigger.propertyName];
+    const triggerType = String(triggerSchema?.type || '').trim();
+    if (!triggerSchema || (triggerType !== 'status' && triggerType !== 'select')) {
+      items.push({
+        key: 'NOTION_EXTRA_STATUS_TRIGGERS',
+        ok: false,
+        required: true,
+        message: triggerSchema
+          ? `'${trigger.propertyName}' has unsupported type '${triggerType}' (expected status or select)`
+          : `Property '${trigger.propertyName}' not found`,
+      });
+      continue;
+    }
+    if (!schemaFromDatabase) {
+      items.push({
+        key: 'NOTION_EXTRA_STATUS_TRIGGERS',
+        ok: true,
+        required: false,
+        message: `'${trigger.propertyName}' = '${trigger.status}' (option list not verified for data-source mode)`,
+      });
+      continue;
+    }
+    const options = listStatusOptionNames(triggerSchema);
+    const found = options.some((option) => normalize(option) === normalize(trigger.status));
+    items.push({
+      key: 'NOTION_EXTRA_STATUS_TRIGGERS',
+      ok: found,
+      required: true,
+      message: found
+        ? `'${trigger.propertyName}' = '${trigger.status}' exists`
+        : `'${trigger.status}' not in '${trigger.propertyName}' options. Examples: ${options.slice(0, 6).join(', ')}`,
+    });
   }
 
   const assigneeSchema = schemaProperties[config.assigneePropertyName];

@@ -61,7 +61,7 @@ const DEFAULT_STATE_FILE = '.notion/bridge-state.json';
 const DEFAULT_INITIAL_LOOKBACK_SECONDS = 0;
 const DEFAULT_AGENT_OUTPUT_DIR = '.notion/intake';
 const DEFAULT_CLEANUP_ON_STATUS = true;
-const DEFAULT_CLEANUP_STATUS = 'Fix Deployed Dev';
+const DEFAULT_CLEANUP_STATUS = 'Fix Deployed Accept';
 const DEFAULT_WORKTREE_MODE = false;
 const DEFAULT_WORKTREE_MAP_FILE = '.notion/worktree-map.json';
 const DEFAULT_ACTIVE_TICKETS_FILE = '.notion/active-tickets.md';
@@ -70,21 +70,25 @@ const DEFAULT_HANDOFF_ALIAS_MAP_FILE = '.notion/handoff-alias-map.json';
 const DEFAULT_ACTIVE_HANDOFFS_FILE = '.notion/active-handoffs.md';
 // Disabled by default: merge sync must never regress QA statuses after restart.
 const DEFAULT_GITLAB_STATUS_SYNC_ON_MERGE = false;
-const DEFAULT_GITLAB_TARGET_BRANCH = 'dev';
+const DEFAULT_GITLAB_TARGET_BRANCH = 'acceptance';
 const DEFAULT_GITLAB_REMOTE = 'origin';
-const DEFAULT_GITLAB_MERGED_STATUS = 'Fix Deployed Dev';
+const DEFAULT_GITLAB_MERGED_STATUS = 'Fix Deployed Accept';
 const DEFAULT_GITLAB_SYNC_INTERVAL_SECONDS = 30;
 const DEFAULT_GITLAB_REVIEW_ON_ASSIGN = false;
 const DEFAULT_GITLAB_REVIEW_SKIP_OWN = true;
 const DEFAULT_GITLAB_REVIEW_AUTO_DISPATCH = false;
 const DEFAULT_GITLAB_REVIEW_AUTO_PUBLISH = false;
 const DEFAULT_REVIEW_STATE_FILE = '.notion/review-state.json';
+const DEFAULT_GITLAB_MR_WATCH = false;
+const DEFAULT_GITLAB_MR_WATCH_REVIEW_INTERVAL_SECONDS = 300;
+const DEFAULT_GITLAB_MR_WATCH_DEPLOY_INTERVAL_SECONDS = 900;
 // Ordered earliest -> latest. Merge sync only moves tickets forward to the merged status.
 const DEFAULT_GITLAB_MERGE_SYNC_STATUS_ORDER = [
   'Not Started',
   'On hold',
   'Blocked',
   'In progress',
+  'Deploying Dev',
   'Pending Deployment Dev',
   'Fix Deployed Dev',
   'Fix Not Working Dev',
@@ -121,6 +125,9 @@ let dispatchActivePageId = '';
 let dispatchStartedAt = '';
 let lastGitlabMergeSyncAtMs = 0;
 let lastGitlabReviewSyncAtMs = 0;
+let lastMrWatchReviewAtMs = 0;
+let lastMrWatchDeployAtMs = 0;
+let mrWatchChild = null;
 let gitlabSyncConfigWarningPrinted = false;
 let gitlabReviewConfigWarningPrinted = false;
 let stopping = false;
@@ -267,6 +274,7 @@ async function loadNotionEnvValues(args) {
     'NOTION_DATA_SOURCE_ID',
     'NOTION_TRIGGER_STATUS',
     'NOTION_STATUS_PROPERTY',
+    'NOTION_EXTRA_STATUS_TRIGGERS',
     'NOTION_ASSIGNEE_PROPERTY',
     'NOTION_ASSIGNEE_IDS',
     'NOTION_ROUTING_KEY_PROPERTY',
@@ -301,6 +309,9 @@ async function loadNotionEnvValues(args) {
     'GITLAB_REVIEW_SKIP_OWN',
     'GITLAB_REVIEW_AUTO_DISPATCH',
     'GITLAB_REVIEW_AUTO_PUBLISH',
+    'GITLAB_MR_WATCH',
+    'GITLAB_MR_WATCH_REVIEW_INTERVAL_SECONDS',
+    'GITLAB_MR_WATCH_DEPLOY_INTERVAL_SECONDS',
     'NOTION_ENV_FILE',
   ];
 
@@ -331,6 +342,39 @@ async function loadNotionEnvValues(args) {
     source,
     candidates,
   };
+}
+
+// Format: "Property=Status" entries separated by ";" or newlines.
+function parseStatusTriggers(raw) {
+  return String(raw || '')
+    .split(/[;\n]/)
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .map((entry) => {
+      const separatorIndex = entry.indexOf('=');
+      const propertyName = separatorIndex > 0 ? entry.slice(0, separatorIndex).trim() : '';
+      const status = separatorIndex > 0 ? entry.slice(separatorIndex + 1).trim() : '';
+      if (!propertyName || !status) {
+        fail(`Invalid NOTION_EXTRA_STATUS_TRIGGERS entry '${entry}'. Use "Property=Status".`);
+      }
+      return { propertyName, status };
+    });
+}
+
+function buildStatusTriggers(primaryTrigger, extraTriggers) {
+  const triggers = [];
+  const seen = new Set();
+  for (const trigger of [primaryTrigger, ...extraTriggers]) {
+    const key = `${trigger.propertyName}\u0000${normalize(trigger.status)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    triggers.push(trigger);
+  }
+  return triggers;
+}
+
+function formatStatusTriggers(triggers) {
+  return triggers.map((trigger) => `'${trigger.propertyName}' = '${trigger.status}'`).join(' OR ');
 }
 
 function maskSecret(value) {
@@ -381,6 +425,19 @@ function buildRuntimeConfig(args, envValues) {
   if (!triggerStatus) {
     fail('NOTION_TRIGGER_STATUS must not be empty.');
   }
+  const statusPropertyName = String(
+    process.env.NOTION_STATUS_PROPERTY ||
+      envValues.NOTION_STATUS_PROPERTY ||
+      getOptionalArg(args, 'status-property', DEFAULT_STATUS_PROPERTY),
+  ).trim();
+  const statusTriggers = buildStatusTriggers(
+    { propertyName: statusPropertyName, status: triggerStatus },
+    parseStatusTriggers(
+      process.env.NOTION_EXTRA_STATUS_TRIGGERS ||
+        envValues.NOTION_EXTRA_STATUS_TRIGGERS ||
+        getOptionalArg(args, 'extra-status-triggers'),
+    ),
+  );
   const outputDirRaw = getOptionalArg(
     args,
     'output-dir',
@@ -442,11 +499,8 @@ function buildRuntimeConfig(args, envValues) {
     databaseId,
     dataSourceId,
     triggerStatus,
-    statusPropertyName: String(
-      process.env.NOTION_STATUS_PROPERTY ||
-        envValues.NOTION_STATUS_PROPERTY ||
-        getOptionalArg(args, 'status-property', DEFAULT_STATUS_PROPERTY),
-    ).trim(),
+    statusPropertyName,
+    statusTriggers,
     assigneePropertyName: String(
       process.env.NOTION_ASSIGNEE_PROPERTY ||
         envValues.NOTION_ASSIGNEE_PROPERTY ||
@@ -684,6 +738,32 @@ function buildRuntimeConfig(args, envValues) {
       DEFAULT_REVIEW_STATE_FILE,
       DEFAULT_REVIEW_STATE_FILE,
     ),
+    gitlabMrWatch: parseBoolean(
+      getOptionalArg(
+        args,
+        'gitlab-mr-watch',
+        process.env.GITLAB_MR_WATCH || envValues.GITLAB_MR_WATCH || String(DEFAULT_GITLAB_MR_WATCH),
+      ),
+      DEFAULT_GITLAB_MR_WATCH,
+    ),
+    gitlabMrWatchReviewIntervalMs:
+      Math.max(
+        60,
+        parseInteger(
+          process.env.GITLAB_MR_WATCH_REVIEW_INTERVAL_SECONDS ||
+            envValues.GITLAB_MR_WATCH_REVIEW_INTERVAL_SECONDS,
+          DEFAULT_GITLAB_MR_WATCH_REVIEW_INTERVAL_SECONDS,
+        ),
+      ) * 1000,
+    gitlabMrWatchDeployIntervalMs:
+      Math.max(
+        60,
+        parseInteger(
+          process.env.GITLAB_MR_WATCH_DEPLOY_INTERVAL_SECONDS ||
+            envValues.GITLAB_MR_WATCH_DEPLOY_INTERVAL_SECONDS,
+          DEFAULT_GITLAB_MR_WATCH_DEPLOY_INTERVAL_SECONDS,
+        ),
+      ) * 1000,
   };
 }
 
@@ -807,6 +887,36 @@ function resolveStatusText(page, statusPropertyName) {
   return propertyValueToText(statusLike);
 }
 
+// Unlike resolveStatusText, an empty watched property stays empty so one status
+// property can never be read as another (the board has several status properties).
+function resolveTriggerStatuses(page, config) {
+  const statuses = {};
+  for (const trigger of config.statusTriggers) {
+    if (Object.prototype.hasOwnProperty.call(statuses, trigger.propertyName)) continue;
+    const property = findPropertyByName(page, trigger.propertyName);
+    statuses[trigger.propertyName] = property
+      ? propertyValueToText(property)
+      : trigger.propertyName === config.statusPropertyName
+        ? resolveStatusText(page, trigger.propertyName)
+        : '';
+  }
+  return statuses;
+}
+
+function findMatchingStatusTrigger(config, statuses) {
+  return (
+    config.statusTriggers.find(
+      (trigger) => normalize(statuses?.[trigger.propertyName]) === normalize(trigger.status),
+    ) || null
+  );
+}
+
+function formatTicketStatuses(statuses) {
+  return Object.entries(statuses || {})
+    .map(([propertyName, value]) => `${propertyName}='${value || ''}'`)
+    .join(', ');
+}
+
 function resolveAssigneeIds(page, assigneePropertyName) {
   const explicit = findPropertyByName(page, assigneePropertyName);
   const source = explicit || findPropertyByType(page, 'people');
@@ -818,19 +928,15 @@ function evaluateFilters({ config, page }) {
   const pageId = String(page?.id || '').trim();
   if (!pageId) return { matched: false, reason: 'Page id is missing from query result.' };
 
-  const status = resolveStatusText(page, config.statusPropertyName);
-  if (!status) {
+  const statuses = resolveTriggerStatuses(page, config);
+  const matchedTrigger = findMatchingStatusTrigger(config, statuses);
+  if (!matchedTrigger) {
     return {
       matched: false,
-      reason: `Could not resolve status from '${config.statusPropertyName}'.`,
+      reason: `Status (${formatTicketStatuses(statuses)}) does not match trigger ${formatStatusTriggers(config.statusTriggers)}.`,
     };
   }
-  if (normalize(status) !== normalize(config.triggerStatus)) {
-    return {
-      matched: false,
-      reason: `Status '${status}' does not match trigger '${config.triggerStatus}'.`,
-    };
-  }
+  const status = statuses[matchedTrigger.propertyName];
 
   const assigneeIds = resolveAssigneeIds(page, config.assigneePropertyName);
   if (config.assigneeIds.size > 0) {
@@ -1087,13 +1193,12 @@ async function queryDatabaseSince(config, cursorIso, options = {}) {
   return pages;
 }
 
-function buildTicketStatusSnapshot(pages, statusPropertyName) {
+function buildTicketStatusSnapshot(pages, config) {
   const ticketStatuses = {};
   for (const page of pages) {
     const pageId = String(page?.id || '').trim();
-    const statusText = resolveStatusText(page, statusPropertyName);
-    if (!pageId || !statusText) continue;
-    ticketStatuses[pageId] = statusText;
+    if (!pageId) continue;
+    ticketStatuses[pageId] = resolveTriggerStatuses(page, config);
   }
   return ticketStatuses;
 }
@@ -1484,6 +1589,43 @@ async function syncAssignedMergeRequestReviews(config) {
   }
 
   return { attempted: true, checked, written, skipped };
+}
+
+// Runs `notion-mr-watch.js` without awaiting it: a fix agent can take minutes and must not
+// stall ticket polling. Output is relayed into the bridge log.
+function runMrWatchPassIfDue(config) {
+  if (!config.gitlabMrWatch || mrWatchChild) return;
+  const now = Date.now();
+  const reviewDue = now - lastMrWatchReviewAtMs >= config.gitlabMrWatchReviewIntervalMs;
+  const deployDue = now - lastMrWatchDeployAtMs >= config.gitlabMrWatchDeployIntervalMs;
+  if (!reviewDue && !deployDue) return;
+  if (reviewDue) lastMrWatchReviewAtMs = now;
+  if (deployDue) lastMrWatchDeployAtMs = now;
+  const phase = reviewDue && deployDue ? 'all' : reviewDue ? 'review' : 'deploy';
+  const script = path.resolve(TOOLKIT_ROOT, 'scripts/notion-mr-watch.js');
+  const args = [script, '--workspace', config.rootWorkspace, '--phase', phase];
+  if (config.dryRun) args.push('--dry-run', 'true');
+  const child = spawn('node', args, {
+    cwd: config.rootWorkspace,
+    env: process.env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  mrWatchChild = child;
+  const relay = (chunk) => {
+    for (const line of String(chunk || '').split(/\r?\n/)) {
+      if (line.trim()) print(`[mr-watch] ${line}`);
+    }
+  };
+  child.stdout.on('data', relay);
+  child.stderr.on('data', relay);
+  child.on('exit', (code) => {
+    mrWatchChild = null;
+    if (code) print(`[mr-watch] ${phase} pass exited with code ${code}`, colors.yellow);
+  });
+  child.on('error', (error) => {
+    mrWatchChild = null;
+    print(`[mr-watch] could not start: ${error?.message || error}`, colors.yellow);
+  });
 }
 
 async function writeActiveTicketsIndex(config, ticketsMap) {
@@ -1939,6 +2081,7 @@ function printUsage() {
   print('  --data-source-id <id>');
   print('  --trigger-status "<label>"');
   print('  --status-property "<name>"');
+  print('  --extra-status-triggers "Support Status=In Progress;Other Status=Doing"');
   print('  --assignee-property "<name>"');
   print('  --assignee-ids abc,def');
   print('  --routing-key-property "<name>"');
@@ -1990,7 +2133,7 @@ async function runPollingLoop(config) {
     colors.dim,
   );
   const baselinePages = await queryDatabaseSince(config, '', { logProgress: true });
-  ticketStatuses = buildTicketStatusSnapshot(baselinePages, config.statusPropertyName);
+  ticketStatuses = buildTicketStatusSnapshot(baselinePages, config);
   cursorIso = new Date().toISOString();
   await writeStateFile(config.stateFile, {
     startedAt,
@@ -2006,7 +2149,7 @@ async function runPollingLoop(config) {
     ticketStatuses,
   });
   print(
-    `Status baseline captured for ${Object.keys(ticketStatuses).length} ticket(s); only future transitions into '${config.triggerStatus}' will dispatch.`,
+    `Status baseline captured for ${Object.keys(ticketStatuses).length} ticket(s); only future transitions into ${formatStatusTriggers(config.statusTriggers)} will dispatch.`,
     colors.dim,
   );
   print(`Polling cursor set to now: ${cursorIso}`, colors.dim);
@@ -2029,13 +2172,20 @@ async function runPollingLoop(config) {
         if (isIsoAfter(editedAt, nextCursorIso)) nextCursorIso = editedAt;
         const statusText = resolveStatusText(page, config.statusPropertyName);
         const pageTitle = resolvePageTitle(page);
+        const currentStatuses = resolveTriggerStatuses(page, config);
         const hadPreviousStatus = Object.prototype.hasOwnProperty.call(ticketStatuses, pageId);
-        const previousStatus = hadPreviousStatus ? String(ticketStatuses[pageId] || '').trim() : '';
-        const enteredTriggerStatus =
-          hadPreviousStatus &&
-          normalize(previousStatus) !== normalize(config.triggerStatus) &&
-          normalize(statusText) === normalize(config.triggerStatus);
-        if (pageId && statusText) ticketStatuses[pageId] = statusText;
+        const previousStatuses = hadPreviousStatus ? ticketStatuses[pageId] || {} : {};
+        // Any trigger property can start intake, but a ticket already in a trigger
+        // status on one property must not dispatch again when another one follows.
+        const previousTrigger = hadPreviousStatus
+          ? findMatchingStatusTrigger(config, previousStatuses)
+          : null;
+        const enteredTrigger =
+          hadPreviousStatus && !previousTrigger
+            ? findMatchingStatusTrigger(config, currentStatuses)
+            : null;
+        const enteredTriggerStatus = Boolean(enteredTrigger);
+        if (pageId) ticketStatuses[pageId] = currentStatuses;
 
         if (config.cleanupOnStatus && config.cleanupStatus) {
           const isCleanupStatus = normalize(statusText) === normalize(config.cleanupStatus);
@@ -2113,9 +2263,11 @@ async function runPollingLoop(config) {
               colors.dim,
             );
           } else {
-            const transitionReason = hadPreviousStatus
-              ? `status remained '${statusText}' (previously '${previousStatus}')`
-              : 'no previous status baseline exists';
+            const transitionReason = !hadPreviousStatus
+              ? 'no previous status baseline exists'
+              : previousTrigger
+                ? `already in trigger status ${previousTrigger.propertyName}='${previousStatuses[previousTrigger.propertyName]}' before this edit (now ${formatTicketStatuses(currentStatuses)})`
+                : `status remained ${formatTicketStatuses(currentStatuses)} (previously ${formatTicketStatuses(previousStatuses)})`;
             print(
               `Ignored page ${pageId} (${matchedPageTitle}): ${transitionReason}; no trigger-status transition detected.`,
               colors.dim,
@@ -2123,7 +2275,11 @@ async function runPollingLoop(config) {
           }
           continue;
         }
-        const dedupeKey = buildDedupeKey(pageId, editedAt, statusText);
+        const dedupeKey = buildDedupeKey(
+          pageId,
+          editedAt,
+          `${enteredTrigger.propertyName}=${currentStatuses[enteredTrigger.propertyName]}`,
+        );
         if (shouldSkipAsDuplicate(dedupeKey, config.dedupeWindowMs)) {
           ignoredCount += 1;
           print(`Ignored duplicate event for page ${pageId}.`, colors.dim);
@@ -2153,6 +2309,8 @@ async function runPollingLoop(config) {
           colors.dim,
         );
       }
+
+      runMrWatchPassIfDue(config);
 
       const reviewSyncResult = await syncAssignedMergeRequestReviews(config);
       if (reviewSyncResult.attempted && reviewSyncResult.written > 0) {
@@ -2264,7 +2422,7 @@ async function main(argv = process.argv) {
   if (config.dataSourceId) {
     print(`data source: ${config.dataSourceId}`, colors.dim);
   }
-  print(`trigger status: ${config.triggerStatus} (property: ${config.statusPropertyName})`, colors.dim);
+  print(`trigger status: ${formatStatusTriggers(config.statusTriggers)}`, colors.dim);
   if (config.assigneeIds.size > 0) {
     print(
       `assignee filter: [${Array.from(config.assigneeIds).join(', ')}]` +
@@ -2313,6 +2471,16 @@ async function main(argv = process.argv) {
     }
   } else {
     print('merge->notion sync: disabled', colors.dim);
+  }
+  if (config.gitlabMrWatch) {
+    print(
+      `mr-watch: enabled review=${Math.round(config.gitlabMrWatchReviewIntervalMs / 1000)}s deploy=${Math.round(
+        config.gitlabMrWatchDeployIntervalMs / 1000,
+      )}s (fix threads, merge when approved, report deploy on the ticket)`,
+      colors.dim,
+    );
+  } else {
+    print('mr-watch: disabled', colors.dim);
   }
   if (config.gitlabReviewOnAssign) {
     print(

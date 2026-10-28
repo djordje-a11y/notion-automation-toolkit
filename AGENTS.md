@@ -21,15 +21,18 @@ These values cannot be inferred reliably. Ask the user (or read from an existing
 | `NOTION_STATUS_PROPERTY` | Property name in their database (often `Status`) |
 | `NOTION_ASSIGNEE_PROPERTY` | Property name in their database (often `Assignee` or `Assigned To`) |
 | `NOTION_ASSIGNEE_IDS` | Notion user UUID(s) allowed to trigger automation |
-| `NOTION_AGENT_GIT_BASE_BRANCH` | Their repo's base branch (`dev`, `acceptance`, etc.) |
+| `NOTION_AGENT_GIT_BASE_BRANCH` | Branch ticket branches are cut from (`acceptance` while `dev` is out of use) |
 
 Optional (only if using GitLab done/push flows):
 
 | Value | Why |
 |-------|-----|
 | `GITLAB_TOKEN` | GitLab PAT or OAuth token for MR creation |
-| `GITLAB_TARGET_BRANCH` | MR target branch (default `dev`) |
-| `GITLAB_REVIEWER_IDS` | Required by `notion-auto push` to assign MR reviewers |
+| `GITLAB_TARGET_BRANCH` | MR target branch (default `acceptance`) |
+| `GITLAB_REVIEWER_IDS` | Required by `notion-auto done` and `notion-auto push` to assign Goran and Stefan as reviewers |
+| `GITLAB_MR_AUTHOR_ID` | GitLab user id of the MR author (Djordje); done/push refuse a token owned by anyone else |
+| `GITLAB_MR_WATCH` | `true` to let `notion-auto mr-watch` fix review threads, merge when approved, and report the deploy |
+| `NOTION_DEPLOYED_MENTION_IDS` | Notion user id(s) tagged in the "Live on acceptance" comment (Ognjen) |
 
 Optional sprint/backlog hygiene (enabled by default on intake):
 
@@ -97,6 +100,7 @@ Optional later:
 - `cursor-agent` — only if using auto-dispatch or MCP handoff script
 - `fzf` — nicer worktree picker (`notion-auto tickets --checkout`)
 - `glab` / GitLab token — only for `notion-auto done`
+- `meetric-mr-create` and `meetric-code-review` skills in `~/.cursor/skills` (Cursor) and/or `~/.claude/skills` (Claude Code) — required whenever agents open MRs or review them. Install from the `meetric-ai-skills` repo with `./scripts/install.sh`.
 
 ### Phase 1 — Collect config from user
 
@@ -111,7 +115,7 @@ Please provide or confirm these values for .notion.local:
 4. Exact trigger status option text (e.g. "In progress")
 5. Assignee property name (e.g. "Assigned To")
 6. Your Notion user ID(s) for NOTION_ASSIGNEE_IDS
-7. Git base branch for new ticket branches (e.g. "acceptance" or "dev")
+7. Git base branch for new ticket branches ("acceptance" while dev is out of use)
 
 Also confirm:
 - The integration is shared with the ticket database
@@ -137,7 +141,7 @@ NOTION_TRIGGER_STATUS="..."          # exact match, case-sensitive
 NOTION_STATUS_PROPERTY="Status"
 NOTION_ASSIGNEE_PROPERTY="Assigned To"
 NOTION_ASSIGNEE_IDS="uuid-here"
-NOTION_AGENT_GIT_BASE_BRANCH="acceptance"   # or dev — match their repo
+NOTION_AGENT_GIT_BASE_BRANCH="acceptance"    # dev is out of use: cut from latest acceptance; one MR into acceptance
 NOTION_AGENT_CREATE_CHAT="false"
 NOTION_AGENT_MODEL="composer-2.5"             # script-driven agent only; IDE chat = user's model
 ```
@@ -201,22 +205,52 @@ notion-auto intake --workspace /path/to/target-repo --page-id <notion-page-id> -
 
 ### Phase 6 — Optional GitLab done-flow
 
-If user wants push + MR + auto-merge, add to `.notion.local`:
+If user wants push + MR, add to `.notion.local`:
 
 ```bash
-GITLAB_TOKEN="glpat-..."
-GITLAB_TARGET_BRANCH="dev"
+GITLAB_TOKEN="glpat-..."          # the MR author's token (GitLab makes the token owner the author)
+GITLAB_TARGET_BRANCH="acceptance"
+GITLAB_MR_AUTHOR_ID="12345"
+NOTION_DEPLOYING_STATUS="Pending Deployment Accept"
 ```
 
-Then after implementation: `notion-auto done` from the ticket worktree. The MR description is filled from the Notion ticket (problem/feature), commit messages (how it is solved), and the ticket URL.
+`dev` is out of use until further notice. Every ticket branch is cut from the latest `acceptance`, and there are no `dev` or `main` ports.
 
-If another developer must review and merge, also configure:
+Then after implementation, from the acceptance-based ticket worktree:
+
+```bash
+notion-auto done --mr-title "<title>" --mr-description-file .notion/mr-description.md
+```
+
+It checks the branch was cut from `acceptance`, checks the token belongs to `GITLAB_MR_AUTHOR_ID`, pushes the branch, opens one MR into `acceptance`, sets the MR creator as Assignee, assigns `GITLAB_REVIEWER_IDS` as reviewers, sets the ticket status to `Pending Deployment Accept`, and (with `GITLAB_MR_WATCH=true`) hands the MR to `notion-auto mr-watch`.
+
+Configure the reviewers (numeric GitLab user IDs for Goran and Stefan):
 
 ```bash
 GITLAB_REVIEWER_IDS="12345,67890"
 ```
 
-Then use `notion-auto push --message "Implement ticket changes"` instead. It commits all current changes, pushes, creates or reuses the MR, assigns the reviewers, and writes the same ticket-aware MR description without enabling auto-merge.
+Agents must write the MR title and description by following the `meetric-mr-create` skill, show them to the user, then pass them with `--mr-title "<title>" --mr-description-file .notion/mr-description.md`. The toolkit no longer generates MR text: without both, `done` and `push` refuse to open a new MR.
+
+`notion-auto push --message "Implement ticket changes"` is the shortcut that also commits: it commits all current changes, pushes, creates or reuses the MR, sets the creator as Assignee, assigns the reviewers, needs the same `--mr-title` / `--mr-description-file` flags, and registers the MR with `mr-watch`.
+
+### Phase 7 — MR watch (fix, merge, report the deploy)
+
+```bash
+GITLAB_MR_WATCH="true"
+GITLAB_MR_WATCH_AGENT="claude"
+GITLAB_DEPLOY_JOB_NAME="deploy-acceptance"
+NOTION_DEPLOYED_STATUS="Fix Deployed Accept"
+NOTION_DEPLOYED_COMMENT="Live on acceptance"
+NOTION_DEPLOYED_MENTION_IDS="<Ognjen's Notion user id>"
+```
+
+The bridge then runs `notion-auto mr-watch` on two timers:
+
+- Every 5 minutes (`GITLAB_MR_WATCH_REVIEW_INTERVAL_SECONDS`): unresolved review threads go to the agent in the ticket worktree. The watcher pushes its commits, replies on each thread, and resolves the fixed ones; threads the agent declines stay open for a person. When no thread is open, a reviewer approved after the last automatic fix, and the pipeline passed, it merges the MR.
+- Every 15 minutes (`GITLAB_MR_WATCH_DEPLOY_INTERVAL_SECONDS`) after the merge: once `GITLAB_DEPLOY_JOB_NAME` succeeded in an `acceptance` pipeline that contains the merge commit, it comments "Live on acceptance" on the ticket mentioning `NOTION_DEPLOYED_MENTION_IDS` and sets the status to `Fix Deployed Accept`.
+
+Without the bridge, run it from cron: `*/5 * * * * notion-auto mr-watch --workspace /path/to/target-repo`. Inspect with `notion-auto mr-watch --list`; register an MR by hand with `notion-auto mr-watch --add --mr-iid <id>`. Agent logs go to `.notion/mr-watch/<iid>.agent.log`.
 
 To get a review handoff when someone assigns you on GitLab (same `@file` flow as tickets):
 
@@ -224,13 +258,13 @@ To get a review handoff when someone assigns you on GitLab (same `@file` flow as
 GITLAB_REVIEW_ON_ASSIGN="true"
 ```
 
-Open a new Cursor chat and attach `@notion-review-<iid>.md`. Discuss first. After the agent consumes the handoff (read + context built), it must delete that root alias (and `notion-review.md` if it points at the same MR). Remaining root `notion-review-*.md` files = unconsumed reviews. Post only when the user asks:
+Open a new Cursor chat and attach `@notion-review-<iid>.md`. The agent reviews by following the `meetric-code-review` skill and asks before every GitLab write. After the agent consumes the handoff (read + context built), it must delete that root alias (and `notion-review.md` if it points at the same MR). Remaining root `notion-review-*.md` files = unconsumed reviews. Post only when the user asks:
 
 ```bash
 notion-auto review-comment --mr-iid <id> --body "<comment>"
 ```
 
-To have `cursor-agent` review and post comments when you are assigned:
+To have `cursor-agent` review and post comments when you are assigned (it follows the `meetric-code-review` method and comment style; `GITLAB_REVIEW_AUTO_PUBLISH` stands in for the skill's confirm-before-posting step, and it never approves):
 
 ```bash
 GITLAB_REVIEW_ON_ASSIGN="true"

@@ -68,6 +68,25 @@ export function sanitizeBranchForHandoffFilename(branch) {
   return value || 'notion-ticket';
 }
 
+export async function resolveMrDescriptionArg(inlineValue, filePath, baseDir = process.cwd()) {
+  const inline = String(inlineValue || '').trim();
+  const file = String(filePath || '').trim();
+  if (inline && file) {
+    throw new Error('Use either --mr-description or --mr-description-file, not both.');
+  }
+  if (!file) return inline;
+  const resolved = path.resolve(baseDir, file);
+  let text = '';
+  try {
+    text = await fs.readFile(resolved, 'utf8');
+  } catch {
+    throw new Error(`Could not read --mr-description-file: ${resolved}`);
+  }
+  const trimmed = text.trim();
+  if (!trimmed) throw new Error(`--mr-description-file is empty: ${resolved}`);
+  return trimmed;
+}
+
 export function buildDefaultMrTitle(ticket, branchName, targetBranch) {
   const title = String(ticket?.title || '').trim();
   if (title) return title.slice(0, MAX_TITLE_CHARS);

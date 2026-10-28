@@ -44,6 +44,10 @@ const SCRIPT_MAP = {
     script: path.resolve(TOOLKIT_ROOT, 'scripts/notion-done.js'),
     prependArgs: [],
   },
+  port: {
+    script: path.resolve(TOOLKIT_ROOT, 'scripts/notion-port.js'),
+    prependArgs: [],
+  },
   push: {
     script: path.resolve(TOOLKIT_ROOT, 'scripts/notion-push.js'),
     prependArgs: [],
@@ -59,6 +63,10 @@ const SCRIPT_MAP = {
   'review-run': {
     script: path.resolve(TOOLKIT_ROOT, 'scripts/notion-mr-review.js'),
     prependArgs: ['--dispatch'],
+  },
+  'mr-watch': {
+    script: path.resolve(TOOLKIT_ROOT, 'scripts/notion-mr-watch.js'),
+    prependArgs: [],
   },
 };
 
@@ -83,8 +91,10 @@ function printUsage() {
       '  intake  Run intake directly',
       '  reply-latest  Add comment to the latest discussion (fallback: page comment)',
       '  tickets  List active tracked ticket worktrees',
-      '  done    Push current branch and open GitLab MR to target branch',
-      '  push    Commit changes, push, open MR to dev, and assign reviewers',
+      '  done    Push, open one MR to GITLAB_TARGET_BRANCH with reviewers, set the ticket status, and watch the MR',
+      '  port    Legacy: port a main-based branch onto <branch>-<target> and open those MRs',
+      '  push    Commit changes, push, open MR to GITLAB_TARGET_BRANCH, assign reviewers, and watch the MR',
+      '  mr-watch  Fix review threads, merge when approved, and report the deploy on the ticket',
       '  review  Write a GitLab MR review handoff (@notion-review-<iid>.md)',
       '  review-run  Write the handoff and dispatch cursor-agent for the MR',
       '  review-comment  Post a GitLab MR comment after the review discussion',
@@ -96,11 +106,13 @@ function printUsage() {
       '  na stop --workspace /path/to/repo',
       '  na intake --workspace /path/to/repo --page-id <notion-page-id> --dispatch',
       '  na tickets --checkout',
-      '  na done --target-branch dev',
+      '  na done',
+      '  na port',
       '  na push --message "Fix ticket behavior"',
       '  na review --mr-iid 42',
       '  na review-run --mr-iid 42',
       '  na review-comment --mr-iid 42 --body "Consider X instead of Y"',
+      '  na mr-watch --list',
       '',
     ].join('\n'),
   );

@@ -59,7 +59,7 @@ const DEFAULT_BRANCH_PREFIX = 'fix';
 const DEFAULT_BRANCH_PREFIX_RULES = 'bugs=fix,epics backlog=feat';
 const DEFAULT_BRANCH_INCLUDE_TICKET_ID = false;
 const DEFAULT_GIT_PREPARE_BRANCH = true;
-const DEFAULT_GIT_BASE_BRANCH = 'dev';
+const DEFAULT_GIT_BASE_BRANCH = 'acceptance';
 const DEFAULT_GIT_REMOTE = 'origin';
 const DEFAULT_GIT_REQUIRE_CLEAN_WORKTREE = true;
 const DEFAULT_AGENT_CREATE_CHAT = false;
@@ -109,13 +109,15 @@ const DEFAULT_RULES = [
   '- Run tests only when explicitly needed to validate your specific change, not speculatively.',
   '- If a test run is taking too long or consuming too much memory, kill it immediately.',
   '',
-  'Completion and handoff rules (mandatory when user asks to commit):',
-  '- Do not hardcode personal names/emails in shared rules or ticket comments.',
+  'Completion and handoff rules (mandatory when user asks to commit or ship):',
+  '- Do not hardcode personal names/emails in ticket comments. Reviewers are assigned by id from `GITLAB_REVIEWER_IDS` (this team: Goran and Stefan). Do not type reviewer names into the MR or the ticket.',
   '- Use custom signing/author commit command only when user explicitly asks for it.',
   '- If user does not explicitly request custom signing/author, use normal commit flow (`git commit -m "<message>"`).',
-  '- Write a meaningful commit message: fix|feat|chore subject + user-visible outcome + why (avoid vague messages). These messages become the GitLab MR Solution section.',
-  '- When user says task is done: commit changes with a meaningful message, then run `notion-auto done` to push, create MR, and enable auto-merge.',
-  '- Do NOT post comments to Notion or update ticket status unless the user explicitly asks.',
+  '- Write a meaningful commit message: fix|feat|chore subject + user-visible outcome + why (avoid vague messages).',
+  '- Write the MR title and description with the `meetric-mr-create` skill into `.notion/mr-description.md`, show them to the user, and wait for confirmation. The toolkit no longer generates MR text.',
+  '- When user says task is done: commit on the acceptance-based ticket branch, then run `notion-auto done --mr-title "<title>" --mr-description-file .notion/mr-description.md`. It pushes the branch, opens one MR into `acceptance` (author: the token owner, Djordje), sets the creator as Assignee, assigns `GITLAB_REVIEWER_IDS` as reviewers, sets the ticket status to `Pending Deployment Accept`, and hands the MR to `notion-auto mr-watch`.',
+  '- `mr-watch` fixes review threads, merges once approved, and after the acceptance deploy tags Ognjen on the ticket and sets `Fix Deployed Accept`. Do not merge or post that comment yourself.',
+  '- Do NOT post a separate Notion comment unless the user explicitly asks.',
   '',
   'Model usage (token cost control):',
   '- Use your selected premium model ONLY for ticket understanding, solution design, code edits, and debugging.',
@@ -125,12 +127,16 @@ const DEFAULT_RULES = [
   '  - GitLab MR/pipeline status checks (not merge-conflict resolution)',
   '- Do NOT use premium thinking models for repetitive Notion/GitLab fetches.',
   '',
-  'Branching and merge conflict rules (CRITICAL):',
+  'Branching and delivery rules (CRITICAL):',
   '- NEVER push directly to `dev`, `acceptance`, or `main`. These are protected branches. All changes go through MRs only.',
-  '- Never commit on `dev`, `acceptance`, or `main`. Checkout `dev`, pull latest, then create your feature branch from there.',
-  '- Branches are created from `dev`: checkout `dev`, pull latest, then create the feature branch.',
-  '- MRs target `dev`. If the MR has merge conflicts with `dev`, do NOT merge/rebase `dev` into the fix branch.',
-  '- Instead: create a temporary merge branch (e.g. `merge/<original-branch>-to-dev`), merge both the fix branch and `dev` into it, resolve conflicts there, push the merge branch to `dev`, and leave the original fix branch untouched.',
+  '- Never commit on `dev`, `acceptance`, or `main`.',
+  '- `dev` is out of use until further notice. Always cut the ticket branch from the latest `acceptance`. Use the usual prefix and slug. No ticket id in the branch name unless explicitly requested.',
+  '- If you create the branch yourself: `git fetch origin acceptance`, then `git checkout -b <prefix>/<slug> origin/acceptance`.',
+  '- Open exactly one MR, into `acceptance`. No MR into `dev` or `main`, no port branches, and do not use `--port`.',
+  '- Never enable GitLab auto-merge. `mr-watch` merges the MR once it is approved.',
+  '- Ship with `notion-auto done` from the acceptance-based ticket branch. It refuses branches that were not cut from `acceptance`.',
+  '- If reviewer ids are missing, ask for Goran and Stefan\'s numeric GitLab user IDs and add them to `.notion.local` as `GITLAB_REVIEWER_IDS`. Do not assign reviewers by name.',
+  '- If the MR has merge conflicts with `acceptance`, merge the latest `origin/acceptance` into the ticket branch, resolve the conflicts there, and push. The same MR stays open and watched.',
 ].join('\n');
 
 const colors = {

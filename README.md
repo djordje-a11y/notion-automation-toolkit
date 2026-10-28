@@ -211,11 +211,10 @@ This performs the full end-of-task handoff in one command:
 
 1. verifies clean working tree (fails if uncommitted changes)
 2. pushes current branch (`git push -u origin HEAD` when remote branch does not exist)
-3. creates (or reuses) GitLab MR targeting `dev`
-4. writes an MR description with ticket context, how the branch solves it, and the Notion ticket link
-5. enables GitLab auto-merge (merge when pipeline succeeds)
+3. creates (or reuses) GitLab MR targeting `GITLAB_TARGET_BRANCH` (default `acceptance`)
+4. uses the MR title and description passed with `--mr-title` and `--mr-description-file`. Agents write these with the `meetric-mr-create` skill; the toolkit no longer generates MR text and refuses to open a new MR without them.
 
-Auto-merge is **enabled by default**. If auto-merge fails (e.g. merge conflicts with `dev`), it warns but does not block — push and MR creation still succeed.
+GitLab auto-merge is **off**. Do not pass `--auto-merge true`. With `GITLAB_MR_WATCH=true`, `notion-auto mr-watch` merges the MR once it is approved (see below).
 
 Dry-run first:
 
@@ -225,17 +224,83 @@ notion-auto done --dry-run true
 
 Required env (add to project `.notion.local`):
 
-- `GITLAB_TOKEN` — GitLab PAT (`glpat-...`) or OAuth2 token (from `glab auth login`); both are supported
-- optional: `GITLAB_TARGET_BRANCH` (default: `dev`)
+- `GITLAB_TOKEN` — GitLab PAT (`glpat-...`) or OAuth2 token (from `glab auth login`); both are supported. GitLab makes the token owner the MR author.
+- optional: `GITLAB_TARGET_BRANCH` (default: `acceptance`)
+- optional: `GITLAB_MR_AUTHOR_ID` (refuse to open the MR when the token belongs to someone else)
 - optional: `GITLAB_REMOTE` (default: `origin`)
-- optional: `GITLAB_AUTO_MERGE` (default: `true`)
+- optional: `GITLAB_AUTO_MERGE` (default: `false`; leave it off)
 - optional: `GITLAB_PROJECT_ID` (auto-inferred from git remote if omitted)
 - optional: `GITLAB_API_URL` (auto-inferred from git remote, fallback `https://gitlab.com/api/v4`)
 
-Disable auto-merge:
+## Acceptance only: one MR into acceptance
+
+`dev` is out of use until further notice. Ticket branches are cut from the latest `acceptance` (`NOTION_AGENT_GIT_BASE_BRANCH`, default `acceptance`). Intake fetches `origin/acceptance` and creates the ticket worktree from it. There are no `dev` or `main` ports. When the fix is committed, run from the ticket branch:
 
 ```bash
-notion-auto done --auto-merge false
+notion-auto done --mr-title "<title>" --mr-description-file .notion/mr-description.md
+```
+
+The command:
+
+1. checks the branch was cut from `acceptance` (it refuses a branch cut from `dev` or `main`)
+2. checks the token belongs to `GITLAB_MR_AUTHOR_ID` (this team: Djordje), so he is the MR author
+3. pushes the branch
+4. opens (or reuses) one MR into `acceptance`
+5. sets the MR creator as Assignee and assigns `GITLAB_REVIEWER_IDS` (this team: Goran and Stefan's GitLab user IDs) as reviewers
+6. sets the Notion ticket status to `Pending Deployment Accept` (`--set-status none` skips it)
+7. registers the MR with `notion-auto mr-watch` when `GITLAB_MR_WATCH=true` (`--watch false` skips it)
+
+Add this to the target repo `.notion.local`:
+
+```bash
+NOTION_AGENT_GIT_BASE_BRANCH="acceptance"
+GITLAB_TARGET_BRANCH="acceptance"
+GITLAB_REVIEWER_IDS="12345,67890"
+GITLAB_MR_AUTHOR_ID="12345"
+NOTION_DEPLOYING_STATUS="Pending Deployment Accept"
+NOTION_CLEANUP_STATUS="Fix Deployed Accept"
+```
+
+`GITLAB_ACCEPTANCE_REVIEWER_IDS` is used as a fallback when `GITLAB_REVIEWER_IDS` is empty.
+
+## MR Watch: fix review threads, merge, report the deploy
+
+`notion-auto mr-watch` follows every MR that `done` or `push` registered until it is live:
+
+- **Review pass** (every 5 minutes): unresolved review threads go to an unattended agent (`GITLAB_MR_WATCH_AGENT`, default `claude`) in the ticket worktree. The agent edits and commits but never pushes or talks to GitLab. The watcher then pushes, replies on each thread ("Fixed in <sha>" or the agent's reason for leaving it), and resolves the fixed threads. Threads the agent declines stay open for a person. At most `GITLAB_MR_WATCH_MAX_FIX_ROUNDS` (5) rounds per MR.
+- **Merge**: when no thread is open, a reviewer approved after the last automatic fix, the pipeline passed, and GitLab reports the MR mergeable, the watcher merges it (`GITLAB_MR_WATCH_AUTO_MERGE=false` stops at "ready to merge").
+- **Deploy pass** (every 15 minutes after the merge): once `GITLAB_DEPLOY_JOB_NAME` (default `deploy-<target>`) succeeded in a target-branch pipeline that contains the merge commit, the watcher comments on the Notion ticket (`NOTION_DEPLOYED_COMMENT`, mentioning `NOTION_DEPLOYED_MENTION_IDS`) and sets `NOTION_DEPLOYED_STATUS`. The deploy job decides, not the pipeline status: a newer merge often cancels the rest of the pipeline after the deploy succeeded.
+
+```bash
+GITLAB_MR_WATCH="true"
+GITLAB_MR_WATCH_AGENT="claude"
+GITLAB_MR_WATCH_REVIEW_INTERVAL_SECONDS="300"
+GITLAB_MR_WATCH_DEPLOY_INTERVAL_SECONDS="900"
+GITLAB_DEPLOY_JOB_NAME="deploy-acceptance"
+NOTION_DEPLOYED_STATUS="Fix Deployed Accept"
+NOTION_DEPLOYED_COMMENT="Live on acceptance"
+NOTION_DEPLOYED_MENTION_IDS="<Ognjen's Notion user id>"
+```
+
+The bridge (`notion-auto start`) runs the passes; output shows up prefixed with `[mr-watch]`. Without the bridge, use cron:
+
+```bash
+*/5 * * * * cd /path/to/repo && notion-auto mr-watch --phase review
+*/15 * * * * cd /path/to/repo && notion-auto mr-watch --phase deploy
+```
+
+Other commands: `notion-auto mr-watch --list`, `notion-auto mr-watch --add --mr-iid <id>` (watch an MR opened another way), `--dry-run true`. State lives in `.notion/mr-watch.json`, agent logs in `.notion/mr-watch/<iid>.agent.log`.
+
+The Claude agent runs with `--permission-mode acceptEdits` and a fixed tool list: file tools, `git status|diff|log|show|add|commit`, and `npx tsc|eslint|vitest run|jest`. `git push` and the GitLab/Notion MCP servers are blocked. Override with `GITLAB_MR_WATCH_AGENT_COMMAND`.
+
+### Legacy: porting a branch cut from main
+
+`notion-auto done --port true` (and `notion-auto port`) are kept for branches cut from `main` under the old flow. They are not used while `dev` is out of use.
+
+Copy the updated agent rules into the target repo after pulling this toolkit change:
+
+```bash
+cp /path/to/notion-automation-toolkit/scripts/notion-ticket-agent-rules.md /path/to/repo/.notion/agent-rules.md
 ```
 
 Token notes:
@@ -256,15 +321,17 @@ This command:
 1. stages all tracked and untracked changes with `git add -A`
 2. commits them (skips the commit if the worktree is already clean)
 3. pushes the current branch
-4. creates or reuses an MR targeting `dev`
-5. writes an MR description with ticket context, how the branch solves it, and the Notion ticket link
+4. creates or reuses an MR targeting `GITLAB_TARGET_BRANCH` (default `acceptance`)
+5. uses the `--mr-title` / `--mr-description-file` text (written per the `meetric-mr-create` skill); a new MR is refused without it
 6. assigns the configured reviewers
+7. sets the MR creator as the Assignee
+8. registers the MR with `notion-auto mr-watch` when `GITLAB_MR_WATCH=true`
 
 Configure the target repo's `.notion.local`:
 
 ```bash
 GITLAB_TOKEN="glpat-..."
-GITLAB_TARGET_BRANCH="dev"
+GITLAB_TARGET_BRANCH="acceptance"
 GITLAB_REVIEWER_IDS="12345,67890"
 # Optional fallback when --message is omitted:
 # NOTION_PUSH_COMMIT_MESSAGE="Implement ticket changes"
@@ -272,7 +339,7 @@ GITLAB_REVIEWER_IDS="12345,67890"
 
 Reviewer IDs are numeric GitLab user IDs. Find your ID under GitLab **Preferences → Account**, or obtain project member IDs through GitLab's project members page/API.
 
-If `--message` and `NOTION_PUSH_COMMIT_MESSAGE` are both omitted, the command derives a message from the current branch name. Use `--dry-run true` to preview without committing, pushing, or creating the MR. `--mr-title` and `--mr-description` override the ticket-aware defaults.
+If `--message` and `NOTION_PUSH_COMMIT_MESSAGE` are both omitted, the command derives a message from the current branch name. Use `--dry-run true` to preview without committing, pushing, or creating the MR.
 
 ## GitLab Review Handoff
 
@@ -298,7 +365,15 @@ GITLAB_REVIEW_AUTO_DISPATCH="true"
 GITLAB_REVIEW_AUTO_PUBLISH="true"
 ```
 
-The agent follows `scripts/notion-review-auto-agent-rules.md`. It posts only real issues through `notion-auto review-comment` and never approves or merges. Dispatch runs in the background so ticket polling is not blocked. Logs go to `.notion/reviews/<iid>.agent.log`.
+The agent follows `scripts/notion-review-auto-agent-rules.md`, which requires the `meetric-code-review` skill's review method and comment style. `GITLAB_REVIEW_AUTO_PUBLISH` counts as the reviewer's standing confirmation to post. The agent posts only real issues (through GitLab MCP, or `notion-auto review-comment`) and never approves or merges. If GitLab MCP or Notion MCP is unavailable, it posts nothing and reports an incomplete review. Interactive reviews from `@notion-review-<iid>.md` follow the same skill and ask before every GitLab write. Dispatch runs in the background so ticket polling is not blocked. Logs go to `.notion/reviews/<iid>.agent.log`.
+
+To run unattended reviews with Claude Code instead of `cursor-agent`:
+
+```bash
+GITLAB_REVIEW_AGENT="claude"
+```
+
+One-time setup: add the MCP servers (`claude mcp add --transport http --scope user gitlab https://gitlab.com/api/v4/mcp` and the same for `notion https://mcp.notion.com/mcp`), sign in to both with `/mcp` in Claude Code, and install the skills with `./scripts/install.sh --claude` in `meetric-ai-skills`. The toolkit finds `claude` on PATH, in `~/.local/bin`, or inside the Cursor/VS Code extension (newest version). Claude runs headless (`claude -p`) with a fixed tool allowlist: read-only file tools, the `gitlab` and `notion` MCP servers (merging is blocked), `notion-auto review-comment`, and removing the root `notion-review-*` aliases.
 
 Manual (no waiting for assign):
 
@@ -319,10 +394,10 @@ This uses the same GitLab poll as ticket intake. A webhook is not required.
 
 ## Merge To Notion Status Sync
 
-When enabled, the bridge can move a linked Notion ticket to `Fix Deployed Dev` after its tracked MR merges:
+When enabled, the bridge can move a linked Notion ticket to `GITLAB_MERGED_NOTION_STATUS` as soon as its tracked MR merges. Keep it off while `GITLAB_MR_WATCH` is on: mr-watch sets the status after the deploy instead.
 
 - reads tracked ticket branches from `.notion/worktree-map.json`
-- checks GitLab for merged MRs to target branch (`dev` by default)
+- checks GitLab for merged MRs to target branch (`acceptance` by default)
 - updates ticket status in Notion using `NOTION_STATUS_PROPERTY`
 
 Safety rules (important):
@@ -334,7 +409,7 @@ Safety rules (important):
 Optional env:
 
 - `GITLAB_STATUS_SYNC_ON_MERGE` (default: `false`)
-- `GITLAB_MERGED_NOTION_STATUS` (default: `Fix Deployed Dev`)
+- `GITLAB_MERGED_NOTION_STATUS` (default: `Fix Deployed Accept`)
 - `GITLAB_SYNC_INTERVAL_SECONDS` (default: `30`)
 - `GITLAB_MERGE_SYNC_STATUS_ORDER` (pipe-separated earliest→latest ladder used to block regressions)
 

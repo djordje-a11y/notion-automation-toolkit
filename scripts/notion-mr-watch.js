@@ -1,0 +1,1053 @@
+#!/usr/bin/env node
+/**
+ * notion mr-watch
+ *
+ * Follows ticket MRs opened by `notion-auto done` / `notion-auto push` until they are live:
+ * - review phase (bridge runs it every GITLAB_MR_WATCH_REVIEW_INTERVAL_SECONDS, default 5 min):
+ *   unresolved review threads go to an unattended agent in the ticket worktree; the watcher
+ *   pushes its commits, replies on each thread, and resolves the fixed ones. Once no thread is
+ *   open, a reviewer approved (after the last fix push), and GitLab reports the MR mergeable,
+ *   the MR is merged.
+ * - deploy phase (default every 15 min): once a successful target-branch pipeline that contains
+ *   the merge commit has run the deploy job, comment on the Notion ticket mentioning
+ *   NOTION_DEPLOYED_MENTION_IDS and set the ticket to NOTION_DEPLOYED_STATUS.
+ *
+ * State lives in .notion/mr-watch.json; a lock file keeps passes from overlapping.
+ */
+
+import process from 'process';
+import path from 'path';
+import { spawn } from 'child_process';
+import { constants as fsConstants } from 'fs';
+import fs from 'fs/promises';
+import { fileURLToPath } from 'url';
+import { resolveTicketContext } from './notion-mr-description.js';
+
+export const MR_WATCH_STATE_FILE = '.notion/mr-watch.json';
+const MR_WATCH_LOCK_FILE = '.notion/mr-watch.lock';
+const MR_WATCH_DIR = '.notion/mr-watch';
+const DEFAULT_GIT_REMOTE = 'origin';
+const DEFAULT_TARGET_BRANCH = 'acceptance';
+const DEFAULT_GITLAB_API_URL = 'https://gitlab.com/api/v4';
+const DEFAULT_NOTION_API_URL = 'https://api.notion.com/v1';
+const DEFAULT_NOTION_API_VERSION = '2022-06-28';
+const DEFAULT_LOCAL_ENV_FILES = ['.notion.local', '.env.local', 'scripts/.notion.local'];
+const DEFAULT_AGENT = 'claude';
+const DEFAULT_MAX_FIX_ROUNDS = 5;
+const DEFAULT_AGENT_TIMEOUT_MINUTES = 30;
+const DEFAULT_DEPLOYED_STATUS = 'Fix Deployed Accept';
+const DEFAULT_DEPLOYED_COMMENT = 'Live on acceptance';
+const AGENTS = new Set(['cursor', 'claude']);
+const PHASES = new Set(['review', 'deploy', 'all']);
+
+const FIX_AGENT_PROMPT =
+  'Read $MR_WATCH_THREADS_FILE. It lists unresolved GitLab review threads on merge request !$MR_WATCH_MR_IID (branch $MR_WATCH_BRANCH). ' +
+  'For each thread: if the reviewer asks for a valid change, make the smallest code change in this worktree that addresses it; ' +
+  'if the request is wrong, unclear, or needs a product decision, change nothing for it. ' +
+  'Run only the focused checks that cover your change. Commit your changes with a conventional message (fix: ..., refactor: ...). ' +
+  'Do not push, do not talk to GitLab or Notion, and do not touch unrelated code. ' +
+  'Finally write JSON to $MR_WATCH_RESULT_FILE: {"threads":[{"id":"<thread id>","status":"fixed"|"not_fixed","reply":"<one or two plain sentences for the reviewer>"}]} with one entry per thread.';
+const DEFAULT_CURSOR_FIX_COMMAND = `cursor-agent --force --print --trust --workspace "$PWD" "${FIX_AGENT_PROMPT}"`;
+const DEFAULT_CLAUDE_FIX_COMMAND = [
+  `"$MR_WATCH_CLAUDE_BIN" -p "${FIX_AGENT_PROMPT}"`,
+  '--permission-mode acceptEdits',
+  '--allowedTools "Read" "Edit" "Write" "Glob" "Grep" "Skill"',
+  '"Bash(git status:*)" "Bash(git diff:*)" "Bash(git log:*)" "Bash(git show:*)" "Bash(git add:*)" "Bash(git commit:*)"',
+  '"Bash(npx tsc:*)" "Bash(npx eslint:*)" "Bash(npx vitest run:*)" "Bash(npx jest:*)"',
+  '--disallowedTools "Bash(git push:*)" "mcp__gitlab" "mcp__notion"',
+].join(' ');
+
+const colors = {
+  reset: '\x1b[0m',
+  green: '\x1b[32m',
+  yellow: '\x1b[33m',
+  red: '\x1b[31m',
+  cyan: '\x1b[36m',
+  dim: '\x1b[2m',
+};
+
+function print(message, color = '') {
+  // eslint-disable-next-line no-console
+  console.log(`${color}${message}${colors.reset}`);
+}
+
+function fail(message) {
+  throw new Error(message);
+}
+
+function normalize(value) {
+  return String(value || '').trim().toLowerCase();
+}
+
+function parseBoolean(value, fallback = false) {
+  const normalized = normalize(value);
+  if (!normalized) return fallback;
+  if (['1', 'true', 'yes', 'y', 'on'].includes(normalized)) return true;
+  if (['0', 'false', 'no', 'n', 'off'].includes(normalized)) return false;
+  return fallback;
+}
+
+function parseInteger(value, fallback) {
+  const parsed = Number.parseInt(String(value || '').trim(), 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function parseList(value) {
+  return String(value || '')
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function parseArgs(argv = process.argv) {
+  const args = { _: [] };
+  for (let i = 2; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (!token.startsWith('--')) {
+      args._.push(token);
+      continue;
+    }
+    const eqIndex = token.indexOf('=');
+    if (eqIndex > 2) {
+      args[token.slice(2, eqIndex)] = token.slice(eqIndex + 1);
+      continue;
+    }
+    const key = token.slice(2);
+    const next = argv[i + 1];
+    if (!next || next.startsWith('--')) {
+      args[key] = true;
+      continue;
+    }
+    args[key] = next;
+    i += 1;
+  }
+  return args;
+}
+
+function getOptionalArg(args, key, fallback = '') {
+  const value = args[key] === true ? '' : String(args[key] || '').trim();
+  return value || fallback;
+}
+
+function resolveWorkspace(argv = process.argv) {
+  const args = parseArgs(argv);
+  const selected =
+    getOptionalArg(args, 'workspace') ||
+    String(process.env.NOTION_TOOLKIT_WORKSPACE || process.env.NOTION_WORKSPACE || '').trim();
+  if (!selected) return process.cwd();
+  return path.isAbsolute(selected) ? selected : path.resolve(process.cwd(), selected);
+}
+
+async function runCommandCapture(binary, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    let stdout = '';
+    let stderr = '';
+    const child = spawn(binary, args, {
+      cwd: options.cwd || process.cwd(),
+      env: options.env || process.env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    if (child.stdout) child.stdout.on('data', (chunk) => (stdout += String(chunk || '')));
+    if (child.stderr) child.stderr.on('data', (chunk) => (stderr += String(chunk || '')));
+    child.on('error', reject);
+    child.on('exit', (code, signal) =>
+      resolve({ code: Number(code || 0), signal: signal || '', stdout, stderr }),
+    );
+  });
+}
+
+async function runGit(args, cwd) {
+  const result = await runCommandCapture('git', args, { cwd });
+  if (result.signal) fail(`git ${args.join(' ')} terminated by signal ${result.signal}`);
+  if (result.code !== 0) {
+    const details = String(result.stderr || result.stdout || '').trim();
+    fail(`git ${args.join(' ')} failed: ${details || `exit code ${result.code}`}`);
+  }
+  return String(result.stdout || '').trim();
+}
+
+async function resolveRootWorkspace(cwd) {
+  const result = await runCommandCapture('git', ['rev-parse', '--git-common-dir'], { cwd }).catch(
+    () => null,
+  );
+  if (!result || result.code !== 0) return cwd;
+  const raw = String(result.stdout || '').trim();
+  if (!raw) return cwd;
+  const commonDir = path.isAbsolute(raw) ? raw : path.resolve(cwd, raw);
+  return path.resolve(commonDir, '..');
+}
+
+function stripOptionalQuotes(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  if (raw.startsWith("'") && raw.endsWith("'")) return raw.slice(1, -1);
+  if (raw.startsWith('"') && raw.endsWith('"')) return raw.slice(1, -1).replace(/\\n/g, '\n');
+  return raw.replace(/\s+#.*$/, '').trim();
+}
+
+function parseEnvText(content) {
+  const entries = {};
+  for (const rawLine of String(content || '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const normalized = line.startsWith('export ') ? line.slice(7).trim() : line;
+    const eqIndex = normalized.indexOf('=');
+    if (eqIndex <= 0) continue;
+    const key = normalized.slice(0, eqIndex).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+    entries[key] = stripOptionalQuotes(normalized.slice(eqIndex + 1));
+  }
+  return entries;
+}
+
+const ENV_KEYS = [
+  'GITLAB_TOKEN',
+  'GITLAB_PROJECT_ID',
+  'GITLAB_API_URL',
+  'GITLAB_TARGET_BRANCH',
+  'GITLAB_REMOTE',
+  'GITLAB_REVIEW_AGENT',
+  'GITLAB_REVIEW_CLAUDE_BIN',
+  'GITLAB_MR_WATCH_AGENT',
+  'GITLAB_MR_WATCH_AGENT_COMMAND',
+  'GITLAB_MR_WATCH_MAX_FIX_ROUNDS',
+  'GITLAB_MR_WATCH_AGENT_TIMEOUT_MINUTES',
+  'GITLAB_MR_WATCH_RESOLVE_FIXED',
+  'GITLAB_MR_WATCH_AUTO_MERGE',
+  'GITLAB_DEPLOY_JOB_NAME',
+  'NOTION_AGENT_GIT_REMOTE',
+  'NOTION_API_TOKEN',
+  'NOTION_API_URL',
+  'NOTION_API_VERSION',
+  'NOTION_STATUS_PROPERTY',
+  'NOTION_DEPLOYED_STATUS',
+  'NOTION_DEPLOYED_COMMENT',
+  'NOTION_DEPLOYED_MENTION_IDS',
+];
+
+async function loadLocalEnv(args, workspace, rootWorkspace) {
+  const explicit = getOptionalArg(args, 'env-file');
+  const candidates = [
+    explicit ? (path.isAbsolute(explicit) ? explicit : path.resolve(workspace, explicit)) : '',
+    ...DEFAULT_LOCAL_ENV_FILES.map((file) => path.resolve(workspace, file)),
+    ...DEFAULT_LOCAL_ENV_FILES.map((file) => path.resolve(rootWorkspace, file)),
+  ];
+  const values = {};
+  let source = '';
+  for (const candidate of [...new Set(candidates.filter(Boolean))]) {
+    let content = '';
+    try {
+      content = await fs.readFile(candidate, 'utf8');
+    } catch {
+      continue;
+    }
+    const parsed = parseEnvText(content);
+    if (!source && ENV_KEYS.some((key) => parsed[key])) source = candidate;
+    for (const key of ENV_KEYS) {
+      if (!values[key] && parsed[key]) values[key] = parsed[key];
+    }
+  }
+  return { values, source };
+}
+
+function parseGitlabProjectPath(remoteUrl) {
+  const sshMatch = String(remoteUrl || '').trim().match(/^[^@]+@([^:]+):(.+)$/);
+  if (sshMatch) return String(sshMatch[2] || '').replace(/\.git$/i, '').trim();
+  try {
+    return new URL(remoteUrl).pathname.replace(/^\/+/, '').replace(/\.git$/i, '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function inferGitlabApiUrl(remoteUrl) {
+  const sshMatch = String(remoteUrl || '').trim().match(/^[^@]+@([^:]+):(.+)$/);
+  if (sshMatch) return `https://${String(sshMatch[1] || '').trim()}/api/v4`;
+  try {
+    const url = new URL(remoteUrl);
+    return `${url.protocol}//${url.host}/api/v4`;
+  } catch {
+    return DEFAULT_GITLAB_API_URL;
+  }
+}
+
+function buildGitlabAuthHeader(token) {
+  return token.startsWith('glpat-')
+    ? { 'PRIVATE-TOKEN': token }
+    : { Authorization: `Bearer ${token}` };
+}
+
+async function gitlabRequest(config, endpointPath, { method = 'GET', body = null } = {}) {
+  const response = await fetch(`${config.gitlabApiUrl}${endpointPath}`, {
+    method,
+    headers: {
+      ...buildGitlabAuthHeader(config.gitlabToken),
+      'Content-Type': 'application/json',
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  let payload = null;
+  try {
+    payload = await response.json();
+  } catch {
+    payload = null;
+  }
+  if (!response.ok) {
+    const message = payload?.message
+      ? typeof payload.message === 'string'
+        ? payload.message
+        : JSON.stringify(payload.message)
+      : payload?.error || `HTTP ${response.status}`;
+    fail(`GitLab API request failed: ${String(message).slice(0, 500)}`);
+  }
+  return payload || {};
+}
+
+async function gitlabRequestAll(config, endpointPath) {
+  const results = [];
+  const separator = endpointPath.includes('?') ? '&' : '?';
+  for (let page = 1; page <= 20; page += 1) {
+    const batch = await gitlabRequest(config, `${endpointPath}${separator}per_page=100&page=${page}`);
+    if (!Array.isArray(batch)) break;
+    results.push(...batch);
+    if (batch.length < 100) break;
+  }
+  return results;
+}
+
+async function notionRequest(config, endpointPath, { method = 'GET', body = null } = {}) {
+  const response = await fetch(`${config.notionApiUrl}${endpointPath}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${config.notionToken}`,
+      'Notion-Version': config.notionApiVersion,
+      'Content-Type': 'application/json',
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  let payload = null;
+  try {
+    payload = await response.json();
+  } catch {
+    payload = null;
+  }
+  if (!response.ok) {
+    const message = payload?.message
+      ? typeof payload.message === 'string'
+        ? payload.message
+        : JSON.stringify(payload.message)
+      : payload?.error || `HTTP ${response.status}`;
+    fail(`Notion API request failed: ${String(message).slice(0, 500)}`);
+  }
+  return payload || {};
+}
+
+async function readJsonFileSafe(filePath, fallbackValue) {
+  try {
+    return JSON.parse(await fs.readFile(filePath, 'utf8'));
+  } catch {
+    return fallbackValue;
+  }
+}
+
+async function writeJsonFile(filePath, payload) {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  await fs.writeFile(filePath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+}
+
+async function readWatchState(rootWorkspace) {
+  const state = await readJsonFileSafe(path.join(rootWorkspace, MR_WATCH_STATE_FILE), { mrs: {} });
+  return state?.mrs && typeof state.mrs === 'object' ? state : { mrs: {} };
+}
+
+async function writeWatchState(rootWorkspace, state) {
+  await writeJsonFile(path.join(rootWorkspace, MR_WATCH_STATE_FILE), {
+    ...state,
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+// Called by done/push once the MR is open. Re-registering an MR keeps its history.
+export async function registerWatchedMr(rootWorkspace, entry) {
+  const iid = String(entry?.iid || '').trim();
+  if (!iid) return null;
+  const state = await readWatchState(rootWorkspace);
+  const previous = state.mrs[iid] || {};
+  const next = {
+    phase: 'review',
+    fixRounds: 0,
+    handledNotes: {},
+    registeredAt: new Date().toISOString(),
+    ...previous,
+    ...Object.fromEntries(Object.entries(entry).filter(([, value]) => value !== '' && value != null)),
+    iid,
+  };
+  if (previous.phase === 'closed') next.phase = 'review';
+  state.mrs[iid] = next;
+  await writeWatchState(rootWorkspace, state);
+  return next;
+}
+
+function isProcessAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
+async function acquireLock(rootWorkspace) {
+  const lockPath = path.join(rootWorkspace, MR_WATCH_LOCK_FILE);
+  await fs.mkdir(path.dirname(lockPath), { recursive: true });
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      await fs.writeFile(lockPath, String(process.pid), { flag: 'wx' });
+      return lockPath;
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+      const holder = Number.parseInt(await fs.readFile(lockPath, 'utf8').catch(() => ''), 10);
+      if (isProcessAlive(holder)) return '';
+      await fs.unlink(lockPath).catch(() => {});
+    }
+  }
+  return '';
+}
+
+async function isExecutableFile(filePath) {
+  try {
+    await fs.access(filePath, fsConstants.X_OK);
+    return (await fs.stat(filePath)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function compareVersionsDesc(a, b) {
+  const pa = a.split('.').map(Number);
+  const pb = b.split('.').map(Number);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
+    const diff = (pb[i] || 0) - (pa[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+async function resolveClaudeBinary(configured) {
+  if (configured) return (await isExecutableFile(configured)) ? configured : '';
+  for (const dir of String(process.env.PATH || '').split(path.delimiter).filter(Boolean)) {
+    const candidate = path.join(dir, 'claude');
+    if (await isExecutableFile(candidate)) return candidate;
+  }
+  const home = process.env.HOME || '';
+  for (const candidate of [path.join(home, '.local/bin/claude'), path.join(home, '.claude/local/claude')]) {
+    if (await isExecutableFile(candidate)) return candidate;
+  }
+  for (const extRoot of ['.cursor/extensions', '.vscode/extensions']) {
+    let names = [];
+    try {
+      names = await fs.readdir(path.join(home, extRoot));
+    } catch {
+      continue;
+    }
+    const versions = names
+      .map((name) => ({ name, version: name.match(/^anthropic\.claude-code-(\d+(?:\.\d+)*)/)?.[1] }))
+      .filter((entry) => entry.version)
+      .sort((a, b) => compareVersionsDesc(a.version, b.version));
+    for (const entry of versions) {
+      const candidate = path.join(home, extRoot, entry.name, 'resources/native-binary/claude');
+      if (await isExecutableFile(candidate)) return candidate;
+    }
+  }
+  return '';
+}
+
+function shortSha(sha) {
+  return String(sha || '').slice(0, 9);
+}
+
+// A thread counts when it has at least one resolvable (non-system) note.
+function summarizeThread(discussion) {
+  const notes = (discussion?.notes || []).filter((note) => !note.system);
+  const resolvable = notes.filter((note) => note.resolvable);
+  if (resolvable.length === 0) return null;
+  return {
+    id: String(discussion.id),
+    resolved: resolvable.every((note) => note.resolved),
+    notes,
+    last: notes[notes.length - 1],
+  };
+}
+
+function threadForAgent(thread) {
+  const position = thread.notes[0]?.position || null;
+  return {
+    id: thread.id,
+    file: position ? position.new_path || position.old_path || null : null,
+    line: position ? position.new_line || position.old_line || null : null,
+    notes: thread.notes.map((note) => ({
+      author: note.author?.username || '',
+      createdAt: note.created_at,
+      body: note.body,
+    })),
+  };
+}
+
+function latestApprovalAt(discussions, meId) {
+  let latest = '';
+  for (const discussion of discussions) {
+    for (const note of discussion?.notes || []) {
+      if (!note.system || Number(note.author?.id) === meId) continue;
+      if (!/^approved this merge request/i.test(String(note.body || '').trim())) continue;
+      if (String(note.created_at) > latest) latest = String(note.created_at);
+    }
+  }
+  return latest;
+}
+
+async function prepareWorktree(entry, config) {
+  const worktree = String(entry.worktreePath || '').trim();
+  if (!worktree) return { ok: false, reason: 'no worktree recorded for this MR' };
+  try {
+    await fs.access(worktree);
+  } catch {
+    return { ok: false, reason: `worktree is gone: ${worktree}` };
+  }
+  const branch = await runGit(['rev-parse', '--abbrev-ref', 'HEAD'], worktree);
+  if (branch !== entry.branch) {
+    return { ok: false, reason: `worktree is on '${branch}', expected '${entry.branch}'` };
+  }
+  if (await runGit(['status', '--porcelain'], worktree)) {
+    return { ok: false, reason: 'worktree has uncommitted changes' };
+  }
+  await runGit(['fetch', config.remote, entry.branch], worktree);
+  const remoteRef = `${config.remote}/${entry.branch}`;
+  const behind = Number(await runGit(['rev-list', '--count', `HEAD..${remoteRef}`], worktree));
+  const ahead = Number(await runGit(['rev-list', '--count', `${remoteRef}..HEAD`], worktree));
+  if (behind > 0 && ahead > 0) {
+    return { ok: false, reason: `local branch and ${remoteRef} have diverged` };
+  }
+  if (behind > 0) await runGit(['merge', '--ff-only', remoteRef], worktree);
+  return { ok: true, worktree };
+}
+
+async function runFixAgent(config, entry, threads) {
+  const worktree = entry.worktreePath;
+  const iid = entry.iid;
+  const dir = path.join(worktree, MR_WATCH_DIR);
+  await fs.mkdir(dir, { recursive: true });
+  const threadsFile = path.join(MR_WATCH_DIR, `${iid}.threads.json`);
+  const resultFile = path.join(MR_WATCH_DIR, `${iid}.result.json`);
+  await writeJsonFile(path.join(worktree, threadsFile), {
+    mrIid: iid,
+    mrUrl: entry.url || '',
+    branch: entry.branch,
+    targetBranch: entry.targetBranch,
+    threads: threads.map(threadForAgent),
+  });
+  await fs.unlink(path.join(worktree, resultFile)).catch(() => {});
+
+  const command = config.agentCommand;
+  let claudeBin = '';
+  if (command.includes('$MR_WATCH_CLAUDE_BIN')) {
+    claudeBin = await resolveClaudeBinary(config.claudeBin);
+    if (!claudeBin) {
+      fail('Claude Code binary not found. Install the Claude Code CLI or set GITLAB_REVIEW_CLAUDE_BIN.');
+    }
+  }
+  const env = {
+    ...process.env,
+    MR_WATCH_THREADS_FILE: threadsFile,
+    MR_WATCH_RESULT_FILE: resultFile,
+    MR_WATCH_MR_IID: String(iid),
+    MR_WATCH_BRANCH: entry.branch,
+    ...(claudeBin ? { MR_WATCH_CLAUDE_BIN: claudeBin } : {}),
+  };
+  if (config.agent === 'cursor') delete env.CURSOR_API_KEY;
+
+  const logPath = path.join(config.rootWorkspace, MR_WATCH_DIR, `${iid}.agent.log`);
+  await fs.mkdir(path.dirname(logPath), { recursive: true });
+  const logFile = await fs.open(logPath, 'a');
+  await logFile.write(`\n--- ${new Date().toISOString()} fixing ${threads.length} thread(s) ---\n`);
+  print(`MR !${iid}: ${config.agent} is fixing ${threads.length} thread(s). Log: ${path.relative(config.rootWorkspace, logPath)}`, colors.cyan);
+
+  const exitCode = await new Promise((resolve) => {
+    const child = spawn('bash', ['-lc', command], {
+      cwd: worktree,
+      env,
+      stdio: ['ignore', logFile.fd, logFile.fd],
+    });
+    const timer = setTimeout(() => {
+      print(`MR !${iid}: agent timed out after ${config.agentTimeoutMinutes} min; stopping it.`, colors.yellow);
+      child.kill('SIGTERM');
+    }, config.agentTimeoutMinutes * 60_000);
+    child.on('exit', (code) => {
+      clearTimeout(timer);
+      resolve(code == null ? 1 : code);
+    });
+    child.on('error', () => {
+      clearTimeout(timer);
+      resolve(1);
+    });
+  });
+  await logFile.close();
+
+  const result = await readJsonFileSafe(path.join(worktree, resultFile), null);
+  const byId = new Map();
+  for (const item of Array.isArray(result?.threads) ? result.threads : []) {
+    if (item?.id) byId.set(String(item.id), item);
+  }
+  return { exitCode, byId };
+}
+
+async function handleReviewThreads(config, entry, pending, projectRef) {
+  if (entry.fixRounds >= config.maxFixRounds) {
+    if (!entry.fixRoundsExhaustedNotified) {
+      print(
+        `MR !${entry.iid}: ${pending.length} open thread(s) but the ${config.maxFixRounds} automatic fix rounds are used up. Needs a person.`,
+        colors.yellow,
+      );
+      entry.fixRoundsExhaustedNotified = true;
+    }
+    return;
+  }
+  const prepared = await prepareWorktree(entry, config);
+  if (!prepared.ok) {
+    print(`MR !${entry.iid}: cannot fix threads automatically (${prepared.reason}).`, colors.yellow);
+    return;
+  }
+  if (config.dryRun) {
+    print(`[dry-run] MR !${entry.iid}: would dispatch ${config.agent} for ${pending.length} thread(s).`, colors.yellow);
+    return;
+  }
+
+  const headBefore = await runGit(['rev-parse', 'HEAD'], prepared.worktree);
+  entry.fixRounds = Number(entry.fixRounds || 0) + 1;
+  const { exitCode, byId } = await runFixAgent(config, entry, pending);
+
+  if (await runGit(['status', '--porcelain'], prepared.worktree)) {
+    await runGit(['add', '-A'], prepared.worktree);
+    await runGit(['commit', '-m', `fix: address review feedback on !${entry.iid}`], prepared.worktree);
+  }
+  const headAfter = await runGit(['rev-parse', 'HEAD'], prepared.worktree);
+  const pushed = headAfter !== headBefore;
+  if (pushed) {
+    await runGit(['push', config.remote, `HEAD:${entry.branch}`], prepared.worktree);
+    entry.lastFixPushedAt = new Date().toISOString();
+    entry.lastFixSha = headAfter;
+    print(`MR !${entry.iid}: pushed ${shortSha(headAfter)}.`, colors.green);
+  }
+
+  if (byId.size === 0) {
+    print(
+      `MR !${entry.iid}: agent exited with code ${exitCode} and left no result; will retry next pass.`,
+      colors.yellow,
+    );
+    return;
+  }
+
+  for (const thread of pending) {
+    const outcome = byId.get(thread.id);
+    if (!outcome) continue;
+    const fixed = normalize(outcome.status) === 'fixed' && pushed;
+    const reply = String(outcome.reply || '').trim() || (fixed ? 'Addressed.' : 'Left as is; needs a person to look.');
+    const body = fixed ? `${reply}\n\nFixed in ${shortSha(headAfter)}.` : reply;
+    try {
+      await gitlabRequest(
+        config,
+        `/projects/${projectRef}/merge_requests/${entry.iid}/discussions/${thread.id}/notes`,
+        { method: 'POST', body: { body } },
+      );
+      if (fixed && config.resolveFixed) {
+        await gitlabRequest(
+          config,
+          `/projects/${projectRef}/merge_requests/${entry.iid}/discussions/${thread.id}?resolved=true`,
+          { method: 'PUT' },
+        );
+      }
+      entry.handledNotes[thread.id] = String(thread.last?.id || '');
+      print(`MR !${entry.iid}: thread ${thread.id.slice(0, 8)} ${fixed ? 'fixed and resolved' : 'answered, left open'}.`, colors.dim);
+    } catch (error) {
+      print(`MR !${entry.iid}: reply on thread ${thread.id.slice(0, 8)} failed: ${error?.message || error}`, colors.yellow);
+    }
+  }
+}
+
+function markMerged(entry, mr) {
+  entry.phase = 'deploy';
+  entry.mergedAt = String(mr.merged_at || new Date().toISOString());
+  entry.mergeSha = String(mr.merge_commit_sha || mr.squash_commit_sha || mr.sha || '');
+}
+
+async function reviewPass(config, entry, projectRef, meId) {
+  const mr = await gitlabRequest(config, `/projects/${projectRef}/merge_requests/${entry.iid}`);
+  entry.url = String(mr.web_url || entry.url || '');
+  entry.title = String(mr.title || entry.title || '');
+  if (mr.state === 'merged') {
+    markMerged(entry, mr);
+    print(`MR !${entry.iid}: merged; watching the ${entry.targetBranch} deploy.`, colors.green);
+    return;
+  }
+  if (mr.state === 'closed') {
+    entry.phase = 'closed';
+    print(`MR !${entry.iid}: closed; no longer watched.`, colors.dim);
+    return;
+  }
+
+  const discussions = await gitlabRequestAll(
+    config,
+    `/projects/${projectRef}/merge_requests/${entry.iid}/discussions`,
+  );
+  const threads = discussions.map(summarizeThread).filter(Boolean);
+  const open = threads.filter((thread) => !thread.resolved);
+  const pending = open.filter(
+    (thread) =>
+      Number(thread.last?.author?.id) !== meId &&
+      entry.handledNotes[thread.id] !== String(thread.last?.id || ''),
+  );
+
+  if (pending.length > 0) {
+    await handleReviewThreads(config, entry, pending, projectRef);
+    return;
+  }
+  if (open.length > 0) {
+    print(`MR !${entry.iid}: ${open.length} thread(s) still open, waiting on reviewers.`, colors.dim);
+    return;
+  }
+
+  const approvals = await gitlabRequest(
+    config,
+    `/projects/${projectRef}/merge_requests/${entry.iid}/approvals`,
+  );
+  const approvers = (approvals?.approved_by || [])
+    .map((item) => item?.user)
+    .filter((user) => user && Number(user.id) !== meId);
+  if (approvers.length === 0) {
+    print(`MR !${entry.iid}: no open threads; waiting for an approval.`, colors.dim);
+    return;
+  }
+  if (entry.lastFixPushedAt && latestApprovalAt(discussions, meId) < entry.lastFixPushedAt) {
+    print(`MR !${entry.iid}: approval predates the last automatic fix; waiting for a fresh approval.`, colors.dim);
+    return;
+  }
+  if (mr.draft) {
+    print(`MR !${entry.iid}: still a draft.`, colors.dim);
+    return;
+  }
+  const pipelineStatus = String(mr.head_pipeline?.status || '');
+  if (pipelineStatus && pipelineStatus !== 'success') {
+    print(`MR !${entry.iid}: approved, pipeline is ${pipelineStatus}.`, pipelineStatus === 'failed' ? colors.yellow : colors.dim);
+    return;
+  }
+  if (mr.detailed_merge_status !== 'mergeable') {
+    print(`MR !${entry.iid}: approved, GitLab merge status is ${mr.detailed_merge_status}.`, colors.yellow);
+    return;
+  }
+  if (!config.autoMerge) {
+    print(`MR !${entry.iid}: ready to merge (GITLAB_MR_WATCH_AUTO_MERGE=false).`, colors.green);
+    return;
+  }
+  if (config.dryRun) {
+    print(`[dry-run] MR !${entry.iid}: would merge into ${mr.target_branch}.`, colors.yellow);
+    return;
+  }
+  const merged = await gitlabRequest(config, `/projects/${projectRef}/merge_requests/${entry.iid}/merge`, {
+    method: 'PUT',
+    body: { sha: mr.sha, should_remove_source_branch: false },
+  });
+  markMerged(entry, merged);
+  print(
+    `MR !${entry.iid}: merged into ${mr.target_branch} (approved by ${approvers.map((user) => user.username).join(', ')}).`,
+    colors.green,
+  );
+}
+
+async function findDeployPipeline(config, entry, projectRef) {
+  const pipelines = await gitlabRequest(
+    config,
+    `/projects/${projectRef}/pipelines?ref=${encodeURIComponent(entry.targetBranch)}&updated_after=${encodeURIComponent(
+      entry.mergedAt,
+    )}&order_by=id&sort=desc&per_page=20`,
+  );
+  const activeStatuses = ['created', 'waiting_for_resource', 'preparing', 'pending', 'running'];
+  let inProgress = false;
+  for (const pipeline of Array.isArray(pipelines) ? pipelines : []) {
+    // A newer merge often cancels the rest of a pipeline after its deploy job already
+    // succeeded, so the deploy job decides, not the pipeline status.
+    if (config.deployJobName) {
+      const jobs = await gitlabRequestAll(config, `/projects/${projectRef}/pipelines/${pipeline.id}/jobs`);
+      const deployJob = jobs.find((job) => job.name === config.deployJobName);
+      if (activeStatuses.includes(deployJob?.status)) inProgress = true;
+      if (deployJob?.status !== 'success') continue;
+    } else {
+      if (activeStatuses.includes(pipeline.status)) inProgress = true;
+      if (pipeline.status !== 'success') continue;
+    }
+    const base = await gitlabRequest(
+      config,
+      `/projects/${projectRef}/repository/merge_base?refs[]=${entry.mergeSha}&refs[]=${pipeline.sha}`,
+    );
+    if (String(base?.id || '') !== entry.mergeSha) continue;
+    return { pipeline, inProgress };
+  }
+  return { pipeline: null, inProgress };
+}
+
+async function postDeployedComment(config, entry) {
+  const richText = [];
+  for (const userId of config.mentionIds) {
+    richText.push({ type: 'mention', mention: { user: { id: userId } } });
+    richText.push({ type: 'text', text: { content: ' ' } });
+  }
+  richText.push({ type: 'text', text: { content: `${config.deployedComment}: ` } });
+  richText.push({
+    type: 'text',
+    text: { content: entry.title || `MR !${entry.iid}`, link: entry.url ? { url: entry.url } : null },
+  });
+  await notionRequest(config, '/comments', {
+    method: 'POST',
+    body: { parent: { page_id: entry.pageId }, rich_text: richText },
+  });
+}
+
+async function setNotionStatus(config, pageId, targetStatus) {
+  const page = await notionRequest(config, `/pages/${encodeURIComponent(pageId)}`);
+  const match = Object.entries(page?.properties || {}).find(
+    ([name]) => normalize(name) === normalize(config.statusPropertyName),
+  );
+  if (!match) fail(`Status property "${config.statusPropertyName}" not found on the ticket.`);
+  const [name, property] = match;
+  const current = property.type === 'status' ? property.status?.name : property.select?.name;
+  if (normalize(current) === normalize(targetStatus)) return false;
+  const payload =
+    property.type === 'status'
+      ? { status: { name: targetStatus } }
+      : property.type === 'select'
+        ? { select: { name: targetStatus } }
+        : fail(`Property "${name}" has unsupported type "${property.type}".`);
+  await notionRequest(config, `/pages/${encodeURIComponent(pageId)}`, {
+    method: 'PATCH',
+    body: { properties: { [name]: payload } },
+  });
+  return true;
+}
+
+async function deployPass(config, entry, projectRef) {
+  if (!entry.mergeSha || !entry.mergedAt) {
+    const mr = await gitlabRequest(config, `/projects/${projectRef}/merge_requests/${entry.iid}`);
+    markMerged(entry, mr);
+  }
+  const { pipeline, inProgress } = await findDeployPipeline(config, entry, projectRef);
+  if (!pipeline) {
+    print(
+      `MR !${entry.iid}: not deployed to ${entry.targetBranch} yet${inProgress ? ' (pipeline running)' : ''}.`,
+      colors.dim,
+    );
+    return;
+  }
+  if (!entry.pageId) {
+    print(`MR !${entry.iid}: deployed in pipeline ${pipeline.id}, but no Notion ticket is linked.`, colors.yellow);
+    entry.phase = 'done';
+    return;
+  }
+  if (config.dryRun) {
+    print(`[dry-run] MR !${entry.iid}: deployed in pipeline ${pipeline.id}; would comment and set '${config.deployedStatus}'.`, colors.yellow);
+    return;
+  }
+  if (!entry.deployCommentAt) {
+    await postDeployedComment(config, entry);
+    entry.deployCommentAt = new Date().toISOString();
+  }
+  const changed = await setNotionStatus(config, entry.pageId, config.deployedStatus);
+  entry.phase = 'done';
+  entry.deployedAt = new Date().toISOString();
+  entry.deployPipelineId = pipeline.id;
+  print(
+    `MR !${entry.iid}: live on ${entry.targetBranch} (pipeline ${pipeline.id}); ticket commented and ${
+      changed ? `set to '${config.deployedStatus}'` : `already '${config.deployedStatus}'`
+    }.`,
+    colors.green,
+  );
+}
+
+async function resolveConfig(args, workspace) {
+  try {
+    process.chdir(workspace);
+  } catch {
+    fail(`Workspace path is not accessible: ${workspace}`);
+  }
+  const rootWorkspace = await resolveRootWorkspace(process.cwd());
+  const loaded = await loadLocalEnv(args, process.cwd(), rootWorkspace);
+  const value = (key, fallback = '') => String(process.env[key] || loaded.values[key] || fallback).trim();
+  const agent = normalize(getOptionalArg(args, 'agent', value('GITLAB_MR_WATCH_AGENT', value('GITLAB_REVIEW_AGENT', DEFAULT_AGENT))));
+  if (!AGENTS.has(agent)) fail(`GITLAB_MR_WATCH_AGENT must be "cursor" or "claude" (got "${agent}").`);
+  const remote = value('GITLAB_REMOTE', value('NOTION_AGENT_GIT_REMOTE', DEFAULT_GIT_REMOTE));
+  let remoteUrl = '';
+  try {
+    remoteUrl = await runGit(['remote', 'get-url', remote], rootWorkspace);
+  } catch {
+    remoteUrl = '';
+  }
+  const targetBranch = value('GITLAB_TARGET_BRANCH', DEFAULT_TARGET_BRANCH);
+  return {
+    rootWorkspace,
+    envSource: loaded.source,
+    remote,
+    targetBranch,
+    gitlabToken: value('GITLAB_TOKEN'),
+    gitlabApiUrl: value('GITLAB_API_URL', inferGitlabApiUrl(remoteUrl)),
+    projectRef: value('GITLAB_PROJECT_ID') || encodeURIComponent(parseGitlabProjectPath(remoteUrl) || ''),
+    notionToken: value('NOTION_API_TOKEN'),
+    notionApiUrl: value('NOTION_API_URL', DEFAULT_NOTION_API_URL).replace(/\/$/, ''),
+    notionApiVersion: value('NOTION_API_VERSION', DEFAULT_NOTION_API_VERSION),
+    statusPropertyName: value('NOTION_STATUS_PROPERTY', 'Status'),
+    deployedStatus: value('NOTION_DEPLOYED_STATUS', DEFAULT_DEPLOYED_STATUS),
+    deployedComment: value('NOTION_DEPLOYED_COMMENT', DEFAULT_DEPLOYED_COMMENT),
+    mentionIds: parseList(value('NOTION_DEPLOYED_MENTION_IDS')),
+    deployJobName: value('GITLAB_DEPLOY_JOB_NAME', `deploy-${targetBranch}`),
+    agent,
+    agentCommand: value(
+      'GITLAB_MR_WATCH_AGENT_COMMAND',
+      agent === 'claude' ? DEFAULT_CLAUDE_FIX_COMMAND : DEFAULT_CURSOR_FIX_COMMAND,
+    ),
+    claudeBin: value('GITLAB_REVIEW_CLAUDE_BIN'),
+    maxFixRounds: parseInteger(value('GITLAB_MR_WATCH_MAX_FIX_ROUNDS'), DEFAULT_MAX_FIX_ROUNDS),
+    agentTimeoutMinutes: parseInteger(value('GITLAB_MR_WATCH_AGENT_TIMEOUT_MINUTES'), DEFAULT_AGENT_TIMEOUT_MINUTES),
+    resolveFixed: parseBoolean(value('GITLAB_MR_WATCH_RESOLVE_FIXED'), true),
+    autoMerge: parseBoolean(value('GITLAB_MR_WATCH_AUTO_MERGE'), true),
+    dryRun: parseBoolean(getOptionalArg(args, 'dry-run', 'false'), false),
+  };
+}
+
+function printUsage() {
+  print('');
+  print('notion mr-watch', colors.cyan);
+  print('');
+  print('Usage:');
+  print('  notion-auto mr-watch [--phase review|deploy|all] [--mr-iid <id>]');
+  print('  notion-auto mr-watch --add --mr-iid <id> [--page-id <notion-page-id>] [--worktree <path>]');
+  print('  notion-auto mr-watch --list');
+  print('');
+  print('One pass over the watched MRs. The bridge runs it on GITLAB_MR_WATCH intervals;');
+  print('without the bridge, run it from cron, e.g. */5 * * * * notion-auto mr-watch --workspace <repo>.');
+  print('');
+  print('Options:');
+  print('  --workspace <path>');
+  print('  --phase review|deploy|all (default all)');
+  print('  --agent cursor|claude (default GITLAB_MR_WATCH_AGENT, then GITLAB_REVIEW_AGENT, then claude)');
+  print('  --dry-run true|false');
+  print('');
+}
+
+async function addWatch(config, args) {
+  const iid = getOptionalArg(args, 'mr-iid');
+  if (!iid) fail('--add needs --mr-iid <id>.');
+  const mr = await gitlabRequest(config, `/projects/${config.projectRef}/merge_requests/${iid}`);
+  const branch = String(mr.source_branch || '');
+  const worktreeArg = getOptionalArg(args, 'worktree');
+  const ticket = await resolveTicketContext({
+    workspace: process.cwd(),
+    rootWorkspace: config.rootWorkspace,
+    branch,
+    worktreePath: worktreeArg || process.cwd(),
+  });
+  const worktreePath = worktreeArg
+    ? path.resolve(process.cwd(), worktreeArg)
+    : await findWorktreeForBranch(config.rootWorkspace, branch);
+  const entry = await registerWatchedMr(config.rootWorkspace, {
+    iid,
+    url: mr.web_url,
+    title: mr.title,
+    branch,
+    targetBranch: mr.target_branch,
+    pageId: getOptionalArg(args, 'page-id') || String(ticket?.pageId || ''),
+    worktreePath,
+  });
+  print(`Watching MR !${iid} (${branch} -> ${mr.target_branch})`, colors.green);
+  print(`  ticket: ${entry.pageId || '(none)'}  worktree: ${entry.worktreePath || '(none)'}`, colors.dim);
+}
+
+async function findWorktreeForBranch(rootWorkspace, branch) {
+  const output = await runGit(['worktree', 'list', '--porcelain'], rootWorkspace).catch(() => '');
+  let current = '';
+  for (const line of output.split('\n')) {
+    if (line.startsWith('worktree ')) current = line.slice(9).trim();
+    if (line.trim() === `branch refs/heads/${branch}`) return current;
+  }
+  return '';
+}
+
+async function main(argv = process.argv) {
+  const args = parseArgs(argv);
+  if (args.help || args.h || args._[0] === 'help') {
+    printUsage();
+    return 0;
+  }
+  const config = await resolveConfig(args, resolveWorkspace(argv));
+  if (!config.gitlabToken) fail('GITLAB_TOKEN is required for mr-watch.');
+  if (!config.projectRef) fail('Could not infer the GitLab project. Set GITLAB_PROJECT_ID.');
+
+  if (args.list) {
+    const state = await readWatchState(config.rootWorkspace);
+    const rows = Object.values(state.mrs);
+    if (rows.length === 0) print('No watched MRs.', colors.dim);
+    for (const entry of rows) {
+      print(`!${entry.iid} ${entry.phase.padEnd(7)} ${entry.branch} -> ${entry.targetBranch}  fixes=${entry.fixRounds || 0}  ${entry.url || ''}`);
+    }
+    return 0;
+  }
+  if (args.add) {
+    await addWatch(config, args);
+    return 0;
+  }
+
+  const phase = normalize(getOptionalArg(args, 'phase', 'all'));
+  if (!PHASES.has(phase)) fail('--phase must be review, deploy, or all.');
+  if (phase !== 'review' && !config.notionToken) fail('NOTION_API_TOKEN is required for the deploy phase.');
+
+  const lockPath = await acquireLock(config.rootWorkspace);
+  if (!lockPath) {
+    print('Another mr-watch pass is still running; skipping.', colors.dim);
+    return 0;
+  }
+  try {
+    const me = await gitlabRequest(config, '/user');
+    const meId = Number(me?.id || 0);
+    const onlyIid = getOptionalArg(args, 'mr-iid');
+    const state = await readWatchState(config.rootWorkspace);
+    const entries = Object.values(state.mrs).filter((entry) => !onlyIid || String(entry.iid) === onlyIid);
+    for (const entry of entries) {
+      entry.handledNotes = entry.handledNotes || {};
+      // An MR merged during this pass gets its first deploy check on the next deploy pass.
+      try {
+        if (entry.phase === 'review' && phase !== 'deploy') {
+          await reviewPass(config, entry, config.projectRef, meId);
+        } else if (entry.phase === 'deploy' && phase !== 'review') {
+          await deployPass(config, entry, config.projectRef);
+        }
+      } catch (error) {
+        print(`MR !${entry.iid}: ${error?.message || error}`, colors.yellow);
+      }
+      entry.checkedAt = new Date().toISOString();
+      // Re-read so a registration made during a long agent run is not lost.
+      const latest = await readWatchState(config.rootWorkspace);
+      latest.mrs[String(entry.iid)] = entry;
+      await writeWatchState(config.rootWorkspace, latest);
+    }
+  } finally {
+    await fs.unlink(lockPath).catch(() => {});
+  }
+  return 0;
+}
+
+const isDirectRun =
+  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isDirectRun) {
+  main()
+    .then((code) => process.exit(code))
+    .catch((error) => {
+      print(`Error: ${error?.message || String(error)}`, colors.red);
+      process.exit(1);
+    });
+}

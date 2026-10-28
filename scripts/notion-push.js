@@ -5,19 +5,21 @@
  * Reviewer-controlled delivery helper:
  * - commits all uncommitted changes
  * - pushes the current branch
- * - creates or reuses a GitLab MR toward dev
- * - fills MR description with ticket context, solution (commits), and Notion link
+ * - creates or reuses a GitLab MR toward GITLAB_TARGET_BRANCH
+ * - title/description come from the meetric-mr-create skill (--mr-title, --mr-description-file)
  * - assigns configured GitLab reviewers
+ * - registers the MR with `notion-auto mr-watch` when GITLAB_MR_WATCH=true
  */
 
 import process from 'process';
 import path from 'path';
 import { spawn } from 'child_process';
 import fs from 'fs/promises';
-import { buildTicketAwareMrDescription } from './notion-mr-description.js';
+import { resolveMrDescriptionArg, resolveTicketContext } from './notion-mr-description.js';
+import { registerWatchedMr } from './notion-mr-watch.js';
 
 const DEFAULT_GIT_REMOTE = 'origin';
-const DEFAULT_TARGET_BRANCH = 'dev';
+const DEFAULT_TARGET_BRANCH = 'acceptance';
 const DEFAULT_GITLAB_API_URL = 'https://gitlab.com/api/v4';
 const DEFAULT_LOCAL_ENV_FILES = ['.notion.local', '.env.local', 'scripts/.notion.local'];
 
@@ -178,6 +180,8 @@ async function loadLocalEnv(args, workspace, rootWorkspace) {
     'GITLAB_REVIEWER_IDS',
     'NOTION_AGENT_GIT_REMOTE',
     'NOTION_PUSH_COMMIT_MESSAGE',
+    'GITLAB_MR_AUTHOR_ID',
+    'GITLAB_MR_WATCH',
   ];
   const values = {};
   let source = '';
@@ -250,35 +254,28 @@ async function gitlabRequest(config, endpointPath, { method = 'GET', body = null
   return payload || {};
 }
 
+async function resolveGitlabCurrentUserId(config) {
+  const me = await gitlabRequest(config, '/user');
+  const id = Number(me?.id || 0);
+  if (!id) fail('Could not resolve the GitLab user to assign as MR assignee.');
+  if (config.mrAuthorId && id !== config.mrAuthorId) {
+    fail(
+      `GITLAB_TOKEN belongs to ${me?.username || 'another user'}, but GITLAB_MR_AUTHOR_ID is ${config.mrAuthorId}. ` +
+        'GitLab makes the token owner the MR author; use the author\'s token.',
+    );
+  }
+  return id;
+}
+
+function mrCreatorAssigneeBody(mr) {
+  const authorId = Number(mr?.author?.id || 0);
+  return authorId ? { assignee_ids: [authorId] } : {};
+}
+
 function defaultCommitMessage(branch) {
   return `Update ${branch.replace(/[\/_-]+/g, ' ').trim()}`;
 }
 
-async function resolveMrCopy(config, branch, pendingCommitMessage = '') {
-  return buildTicketAwareMrDescription({
-    workspace: config.workspace,
-    rootWorkspace: config.rootWorkspace,
-    branch,
-    remote: config.remote,
-    targetBranch: config.targetBranch,
-    runGit,
-    pendingCommitMessage,
-  });
-}
-
-function printMrDescriptionPreview(description, { dryRun = false } = {}) {
-  const label = dryRun ? '[dry-run] MR description:' : 'MR description:';
-  const color = dryRun ? colors.yellow : colors.dim;
-  const text = String(description || '').trim();
-  if (!text) {
-    print(`${label} (empty)`, colors.dim);
-    return;
-  }
-  print(label, color);
-  for (const line of text.split(/\r?\n/)) {
-    print(`  ${line}`, colors.dim);
-  }
-}
 
 function printUsage() {
   print('');
@@ -291,10 +288,12 @@ function printUsage() {
   print('  --workspace <path>');
   print('  --message "<commit message>"');
   print('  --remote <name> (default origin)');
-  print('  --target-branch <name> (default dev)');
+  print(`  --target-branch <name> (default GITLAB_TARGET_BRANCH, then ${DEFAULT_TARGET_BRANCH})`);
   print('  --reviewer-ids "<id,id,...>"');
-  print('  --mr-title "<title>"');
+  print('  --mr-title "<title>" (required for a new MR; write it with the meetric-mr-create skill)');
   print('  --mr-description "<text>"');
+  print('  --mr-description-file <path> (required for a new MR unless --mr-description; Markdown file)');
+  print('  --watch true|false (default GITLAB_MR_WATCH; hand the MR to notion-auto mr-watch)');
   print('  --env-file <path>');
   print('  --dry-run true|false');
   print('  --json true|false');
@@ -351,7 +350,10 @@ async function main(argv = process.argv) {
       process.env.NOTION_PUSH_COMMIT_MESSAGE || loadedEnv.values.NOTION_PUSH_COMMIT_MESSAGE || '',
     ),
     mrTitle: getOptionalArg(args, 'mr-title'),
-    mrDescription: getOptionalArg(args, 'mr-description'),
+    mrDescription: await resolveMrDescriptionArg(
+      getOptionalArg(args, 'mr-description'),
+      getOptionalArg(args, 'mr-description-file'),
+    ),
     gitlabToken: String(process.env.GITLAB_TOKEN || loadedEnv.values.GITLAB_TOKEN || '').trim(),
     gitlabProjectId: String(
       process.env.GITLAB_PROJECT_ID || loadedEnv.values.GITLAB_PROJECT_ID || '',
@@ -359,6 +361,11 @@ async function main(argv = process.argv) {
     gitlabApiUrl: String(
       process.env.GITLAB_API_URL || loadedEnv.values.GITLAB_API_URL || '',
     ).trim(),
+    mrAuthorId: Number(process.env.GITLAB_MR_AUTHOR_ID || loadedEnv.values.GITLAB_MR_AUTHOR_ID || 0) || 0,
+    watch: parseBoolean(
+      getOptionalArg(args, 'watch', process.env.GITLAB_MR_WATCH || loadedEnv.values.GITLAB_MR_WATCH || 'false'),
+      false,
+    ),
     dryRun: parseBoolean(getOptionalArg(args, 'dry-run', 'false'), false),
     json: parseBoolean(getOptionalArg(args, 'json', 'false'), false),
   };
@@ -403,19 +410,18 @@ async function main(argv = process.argv) {
     await runGit(['push', '-u', config.remote, 'HEAD'], config.workspace);
   }
 
-  const generated =
-    config.mrTitle && config.mrDescription
-      ? null
-      : await resolveMrCopy(config, branch, config.dryRun && hasChanges ? commitMessage : '');
-  const title = config.mrTitle || generated?.title || `${branch} -> ${config.targetBranch}`;
-  const description = config.mrDescription || generated?.description || '';
+  const title = config.mrTitle;
+  const description = config.mrDescription;
+  const mrCopyHint =
+    'A new MR needs the title and description written with the meetric-mr-create skill: ' +
+    'pass --mr-title "<title>" --mr-description-file .notion/mr-description.md.';
 
   if (config.dryRun) {
     print(
-      `[dry-run] MR: ${title}; reviewers=${config.reviewerIds.join(',')}`,
+      `[dry-run] MR: ${title || '(no title)'}; assignee=creator; reviewers=${config.reviewerIds.join(',')}`,
       colors.yellow,
     );
-    if (!config.mrDescription) printMrDescriptionPreview(description, { dryRun: true });
+    if (!title || !description) print(`[dry-run] ${mrCopyHint}`, colors.yellow);
   }
 
   let mrUrl = '';
@@ -436,11 +442,16 @@ async function main(argv = process.argv) {
       const updated = await gitlabRequest(
         config,
         `/projects/${projectRef}/merge_requests/${mrIid}`,
-        { method: 'PUT', body: { reviewer_ids: config.reviewerIds } },
+        {
+          method: 'PUT',
+          body: { reviewer_ids: config.reviewerIds, ...mrCreatorAssigneeBody(existingMr) },
+        },
       );
       mrUrl = String(updated.web_url || mrUrl).trim();
       mrCreated = false;
     } else {
+      if (!title || !description) fail(`Branch pushed, no MR opened. ${mrCopyHint}`);
+      const creatorId = await resolveGitlabCurrentUserId(config);
       const created = await gitlabRequest(config, `/projects/${projectRef}/merge_requests`, {
         method: 'POST',
         body: {
@@ -448,6 +459,7 @@ async function main(argv = process.argv) {
           target_branch: config.targetBranch,
           title,
           description,
+          assignee_ids: [creatorId],
           reviewer_ids: config.reviewerIds,
           remove_source_branch: false,
         },
@@ -456,6 +468,25 @@ async function main(argv = process.argv) {
       mrUrl = String(created.web_url || '').trim();
       mrCreated = true;
     }
+  }
+
+  let watched = null;
+  if (config.watch && !config.dryRun && mrIid) {
+    const ticket = await resolveTicketContext({
+      workspace: config.workspace,
+      rootWorkspace: config.rootWorkspace,
+      branch,
+      worktreePath: config.workspace,
+    });
+    await registerWatchedMr(config.rootWorkspace, {
+      iid: mrIid,
+      url: mrUrl,
+      branch,
+      targetBranch: config.targetBranch,
+      pageId: String(ticket?.pageId || '').trim(),
+      worktreePath: config.workspace,
+    });
+    watched = true;
   }
 
   const output = {
@@ -470,6 +501,7 @@ async function main(argv = process.argv) {
     mrCreated,
     mrIid,
     mrUrl: mrUrl || null,
+    watched,
   };
 
   if (config.json) {
@@ -484,6 +516,7 @@ async function main(argv = process.argv) {
     print(`push: ${config.remote}/${branch}`, colors.green);
     print(`MR: ${mrUrl || 'created but URL missing'}`, mrUrl ? colors.green : colors.yellow);
     print(`reviewers: ${config.reviewerIds.join(', ')}`, colors.green);
+    if (watched) print(`watching MR !${mrIid} (notion-auto mr-watch)`, colors.dim);
   }
   return 0;
 }

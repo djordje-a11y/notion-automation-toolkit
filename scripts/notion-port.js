@@ -2,12 +2,14 @@
 /**
  * Port the current ticket branch onto one branch per target (default: acceptance, dev).
  *
- * - detects the base the ticket branch was cut from (preferred NOTION_AGENT_GIT_BASE_BRANCH, default main)
+ * - detects the base the ticket branch was cut from (preferred NOTION_AGENT_GIT_BASE_BRANCH, default acceptance)
  * - for every target other than that base: branch `<source>-<target>` cut from latest `<target>`
- * - cherry-picks the commits that are on the source branch and not on its base
+ *   (an acceptance-based ticket branch gets one port: `<source>-dev`)
+ * - cherry-picks the commits that are on the source branch and not on its base; re-running
+ *   picks only the commits the port branch does not have yet and reuses the open MR
  * - pushes and opens a GitLab MR into each target
- * - assigns GITLAB_ACCEPTANCE_REVIEWER_IDS on every port MR
- * - sets the Notion ticket status (default `Deploying Dev`)
+ * - assigns GITLAB_ACCEPTANCE_REVIEWER_IDS (fallback GITLAB_REVIEWER_IDS) on every port MR
+ * - sets the Notion ticket status only when NOTION_DEPLOYING_STATUS / --set-status is given
  */
 
 import process from 'process';
@@ -22,9 +24,9 @@ import {
 } from './notion-mr-description.js';
 
 const DEFAULT_GIT_REMOTE = 'origin';
-export const DEFAULT_BASE_BRANCH = 'main';
+export const DEFAULT_BASE_BRANCH = 'acceptance';
 export const DEFAULT_PORT_TARGETS = ['acceptance', 'dev'];
-const DEFAULT_STATUS = 'Deploying Dev';
+const DEFAULT_STATUS = '';
 const DEFAULT_STATUS_PROPERTY = 'Status';
 const DEFAULT_GITLAB_API_URL = 'https://gitlab.com/api/v4';
 const DEFAULT_NOTION_API_URL = 'https://api.notion.com/v1';
@@ -68,11 +70,11 @@ export function parseReviewerIds(value) {
   const parts = raw.split(',').map((item) => item.trim()).filter(Boolean);
   if (parts.length === 0) return [];
   if (parts.some((item) => !/^\d+$/.test(item))) {
-    fail('GITLAB_ACCEPTANCE_REVIEWER_IDS must contain positive numeric IDs separated by commas.');
+    fail('Reviewer IDs must be positive numeric GitLab user IDs separated by commas.');
   }
   const ids = parts.map((item) => Number(item));
   if (ids.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
-    fail('GITLAB_ACCEPTANCE_REVIEWER_IDS must contain positive numeric IDs separated by commas.');
+    fail('Reviewer IDs must be positive numeric GitLab user IDs separated by commas.');
   }
   return [...new Set(ids)];
 }
@@ -218,6 +220,7 @@ async function loadEnvValues(args, workspace, rootWorkspace) {
     'GITLAB_REMOTE',
     'GITLAB_PORT_TARGETS',
     'GITLAB_ACCEPTANCE_REVIEWER_IDS',
+    'GITLAB_REVIEWER_IDS',
     'NOTION_AGENT_GIT_REMOTE',
     'NOTION_AGENT_GIT_BASE_BRANCH',
     'NOTION_API_TOKEN',
@@ -509,8 +512,8 @@ function conflictInstructions({ worktreePath, portBranch, sourceBranch, targetBr
     `1. cd "${worktreePath}"`,
     `2. Resolve the conflicts, or recreate the same change if ${targetBranch} differs.`,
     '3. git add the resolved files, then `git cherry-pick --continue` (or commit your own fix if you aborted the cherry-pick).',
-    `4. Re-run from the source branch ${sourceBranch}: notion-auto done --port true`,
-    '   If you already committed the port fix yourself: notion-auto done --port true --accept-port-as-is true',
+    `4. Re-run from the source branch ${sourceBranch}: notion-auto done`,
+    '   If you already committed the port fix yourself: notion-auto done --accept-port-as-is true',
     'Do not change the ticket status until that command finishes.',
   ].join('\n');
 }
@@ -956,7 +959,7 @@ export async function runPort(config) {
   const targets = uniqueNonEmpty(config.targets || []);
   assertPortableSourceBranch(sourceBranch, targets);
   if (!config.reviewerIds?.length) {
-    fail('GITLAB_ACCEPTANCE_REVIEWER_IDS is required to assign reviewers on the port MRs.');
+    fail('GITLAB_REVIEWER_IDS (or GITLAB_ACCEPTANCE_REVIEWER_IDS) is required to assign reviewers on the port MRs.');
   }
   if (!config.dryRun && !config.gitlabToken) {
     fail('GITLAB_TOKEN is required to open the port MRs.');
@@ -988,12 +991,12 @@ export async function runPort(config) {
     }
   }
 
-  if (config.dryRun) {
+  if (config.dryRun && config.setStatus) {
     print(`[dry-run] Notion status: ${config.setStatus} (page ${pageId || 'unresolved'})`, colors.yellow);
   }
-  let statusResult;
+  let statusResult = { updated: null };
   try {
-    statusResult = await updateNotionStatus({ ...config, pageId });
+    if (config.setStatus) statusResult = await updateNotionStatus({ ...config, pageId });
   } catch (error) {
     const opened = ports
       .filter((port) => port.mrUrl)
@@ -1009,7 +1012,7 @@ export async function runPort(config) {
     reviewerIds: config.reviewerIds,
     pageId: pageId || null,
     statusUpdated: statusResult.updated,
-    statusValue: config.setStatus,
+    statusValue: config.setStatus || null,
     dryRun: Boolean(config.dryRun),
   };
 }
@@ -1023,15 +1026,15 @@ function printUsage() {
   print('');
   print('Usage:');
   print('  notion-auto port');
-  print('  notion-auto done --port true');
+  print('  notion-auto done   (opens the acceptance MR and runs this port)');
   print('');
   print('Options:');
   print('  --workspace <path>');
   print(`  --remote <name> (default ${DEFAULT_GIT_REMOTE})`);
   print(`  --base-branch <name> (preferred base; default NOTION_AGENT_GIT_BASE_BRANCH or ${DEFAULT_BASE_BRANCH})`);
   print(`  --port-targets "<branch,branch>" (default GITLAB_PORT_TARGETS or ${DEFAULT_PORT_TARGETS.join(',')})`);
-  print('  --acceptance-reviewer-ids "<id,id,...>" (reviewers on every port MR)');
-  print(`  --set-status "<value>" (default ${DEFAULT_STATUS})`);
+  print('  --acceptance-reviewer-ids "<id,id,...>" (reviewers on every port MR; default GITLAB_REVIEWER_IDS)');
+  print('  --set-status "<value>" (default NOTION_DEPLOYING_STATUS; empty leaves the status alone)');
   print('  --page-id <notion-page-id>');
   print(`  --status-property "<name>" (default ${DEFAULT_STATUS_PROPERTY})`);
   print('  --accept-port-as-is true|false');
@@ -1087,6 +1090,8 @@ export async function portConfigFromArgs(argv = process.argv) {
         'acceptance-reviewer-ids',
         process.env.GITLAB_ACCEPTANCE_REVIEWER_IDS ||
           loadedEnv.values.GITLAB_ACCEPTANCE_REVIEWER_IDS ||
+          process.env.GITLAB_REVIEWER_IDS ||
+          loadedEnv.values.GITLAB_REVIEWER_IDS ||
           '',
       ),
     ),
@@ -1140,6 +1145,7 @@ async function main(argv = process.argv) {
     return 0;
   }
   const config = await portConfigFromArgs(argv);
+  if (normalize(config.setStatus) === 'none') config.setStatus = '';
   try {
     process.chdir(config.workspace);
   } catch {
@@ -1189,6 +1195,7 @@ export function printPortSummary(result) {
     if (result.ports.some((port) => !port.skippedBecauseAlreadyOnTarget)) {
       print(`Port reviewers: ${result.reviewerIds.join(', ')}`, colors.green);
     }
+    if (!result.statusValue) return;
     print(
       result.statusUpdated
         ? `Notion status: ${result.statusValue}`

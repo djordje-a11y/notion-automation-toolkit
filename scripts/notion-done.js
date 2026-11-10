@@ -4,15 +4,15 @@
  *
  * End-of-task helper:
  * - verifies git state
+ * - checks the branch was cut from the target branch (GITLAB_TARGET_BRANCH, default acceptance)
  * - pushes current branch (git push -u origin HEAD when branch has no remote)
- * - checks the branch was cut from the target branch (GITLAB_TARGET_BRANCH)
  * - opens GitLab MR toward the target branch, creator as assignee, GITLAB_REVIEWER_IDS
  *   as reviewers; GITLAB_MR_AUTHOR_ID pins who may create it (the token's user is the author)
  * - title/description come from the meetric-mr-create skill (--mr-title, --mr-description-file)
- * - sets the Notion ticket status (NOTION_DEPLOYING_STATUS)
- * - registers the MR with `notion-auto mr-watch` when GITLAB_MR_WATCH=true
- * - with --port: ports the commits to every GITLAB_PORT_TARGETS branch instead; a
- *   branch cut from one of those targets gets a direct MR there, the rest are ported
+ * - ports the commits to every other GITLAB_PORT_TARGETS branch (default: dev) as
+ *   `<branch>-dev`, with its own MR and the same reviewers (on by default; --port false skips it)
+ * - leaves the Notion status alone unless NOTION_DEPLOYING_STATUS / --set-status is given
+ * - registers the MRs with `notion-auto mr-watch` when GITLAB_MR_WATCH=true
  */
 
 import process from 'process';
@@ -20,9 +20,8 @@ import path from 'path';
 import { spawn } from 'child_process';
 import fs from 'fs/promises';
 import { resolveMrDescriptionArg, resolveTicketContext } from './notion-mr-description.js';
-import { registerWatchedMr } from './notion-mr-watch.js';
+import { registerPortMrs, registerWatchedMr } from './notion-mr-watch.js';
 import {
-  DEFAULT_BASE_BRANCH,
   assertPortableSourceBranch,
   detectBaseBranch,
   fetchBranches,
@@ -405,14 +404,13 @@ function printUsage() {
   print('Options:');
   print('  --workspace <path>');
   print(`  --remote <name> (default ${DEFAULT_GIT_REMOTE})`);
-  print(`  --target-branch <name> (default ${DEFAULT_TARGET_BRANCH}; ignored with --port)`);
-  print('  --reviewer-ids "<id,id,...>" (reviewers on the MR to the target branch)');
-  print('  --port true|false (alias: --port-acceptance)');
-  print(`  --base-branch <name> (preferred base; default ${DEFAULT_BASE_BRANCH})`);
+  print(`  --target-branch <name> (default ${DEFAULT_TARGET_BRANCH}; the branch the ticket branch was cut from)`);
+  print('  --reviewer-ids "<id,id,...>" (reviewers on every MR)');
+  print('  --port true|false (default true: also port to the other GITLAB_PORT_TARGETS)');
   print('  --port-targets "<branch,branch>" (default acceptance,dev)');
-  print('  --acceptance-reviewer-ids "<id,id,...>" (reviewers on every port MR)');
+  print('  --acceptance-reviewer-ids "<id,id,...>" (reviewers on the port MRs; default --reviewer-ids)');
   print('  --accept-port-as-is true|false');
-  print('  --set-status "<value>" (default "Pending Deployment Accept"; "none" skips the status change)');
+  print('  --set-status "<value>" (default NOTION_DEPLOYING_STATUS, empty = leave the status alone)');
   print('  --page-id <notion-page-id>');
   print('  --status-property "<name>" (default Status)');
   print('  --env-file <path>');
@@ -430,12 +428,11 @@ function printUsage() {
   print(`  GITLAB_TARGET_BRANCH (optional; default ${DEFAULT_TARGET_BRANCH})`);
   print('  GITLAB_REVIEWER_IDS (required unless --push-only; fallback GITLAB_ACCEPTANCE_REVIEWER_IDS)');
   print(`  GITLAB_REMOTE (optional; default ${DEFAULT_GIT_REMOTE})`);
-  print(`  GITLAB_AUTO_MERGE (optional; default ${DEFAULT_AUTO_MERGE ? 'true' : 'false'}; dev MR only)`);
-  print('  GITLAB_PORT (optional; default false)');
+  print(`  GITLAB_AUTO_MERGE (optional; default ${DEFAULT_AUTO_MERGE ? 'true' : 'false'}; leave it off)`);
+  print('  GITLAB_PORT (optional; default true)');
   print('  GITLAB_PORT_TARGETS (optional; default acceptance,dev)');
-  print(`  NOTION_AGENT_GIT_BASE_BRANCH (optional; preferred base, default ${DEFAULT_BASE_BRANCH})`);
-  print('  GITLAB_ACCEPTANCE_REVIEWER_IDS (required when porting; reviewers on every port MR)');
-  print('  NOTION_DEPLOYING_STATUS (optional; default "Pending Deployment Accept")');
+  print('  GITLAB_ACCEPTANCE_REVIEWER_IDS (optional; reviewers on the port MRs, default GITLAB_REVIEWER_IDS)');
+  print('  NOTION_DEPLOYING_STATUS (optional; default empty = leave the ticket status alone)');
   print('  GITLAB_MR_AUTHOR_ID (optional; refuse to open the MR when the token belongs to someone else)');
   print('  GITLAB_MR_WATCH (optional; default false)');
   print('  GITLAB_PROJECT_ID (optional; fallback uses remote URL path)');
@@ -498,17 +495,10 @@ async function main(argv = process.argv) {
             loadedEnv.values.GITLAB_PORT ||
             process.env.GITLAB_PORT_ACCEPTANCE ||
             loadedEnv.values.GITLAB_PORT_ACCEPTANCE ||
-            'false',
+            'true',
         ),
       ),
-      false,
-    ),
-    preferredBaseBranch: getOptionalArg(
-      args,
-      'base-branch',
-      process.env.NOTION_AGENT_GIT_BASE_BRANCH ||
-        loadedEnv.values.NOTION_AGENT_GIT_BASE_BRANCH ||
-        DEFAULT_BASE_BRANCH,
+      true,
     ),
     portTargets: parsePortTargets(
       getOptionalArg(
@@ -530,7 +520,7 @@ async function main(argv = process.argv) {
     setStatus: getOptionalArg(
       args,
       'set-status',
-      process.env.NOTION_DEPLOYING_STATUS || loadedEnv.values.NOTION_DEPLOYING_STATUS || 'Pending Deployment Accept',
+      process.env.NOTION_DEPLOYING_STATUS || loadedEnv.values.NOTION_DEPLOYING_STATUS || '',
     ),
     reviewerIds: parseReviewerIds(
       getOptionalArg(
@@ -584,6 +574,9 @@ async function main(argv = process.argv) {
   };
 
   if (normalize(config.setStatus) === 'none') config.setStatus = '';
+  // --push-only only pushes; there is nothing to port without opening MRs.
+  if (config.pushOnly) config.port = false;
+  if (config.acceptanceReviewerIds.length === 0) config.acceptanceReviewerIds = config.reviewerIds;
 
   await runGit(['rev-parse', '--is-inside-work-tree'], config.workspace);
   const currentBranch = await runGit(['rev-parse', '--abbrev-ref', 'HEAD'], config.workspace);
@@ -598,59 +591,25 @@ async function main(argv = process.argv) {
 
   let baseBranch = '';
   let portTargets = [];
-  let openDirectMr = true;
-  if (config.port) {
-    if (config.pushOnly) {
-      fail('Cannot combine --push-only with --port.');
-    }
-    assertPortableSourceBranch(currentBranch, config.portTargets);
-    if (config.acceptanceReviewerIds.length === 0) {
-      fail(
-        'GITLAB_ACCEPTANCE_REVIEWER_IDS is required when --port is set. Use the GitLab user IDs for the reviewers.',
-      );
-    }
-    if (!config.dryRun && !config.notionToken) {
-      fail('NOTION_API_TOKEN is required to set the ticket status after the port MRs are opened.');
-    }
-    await fetchBranches(config.workspace, config.remote, [
-      config.preferredBaseBranch,
-      ...config.portTargets,
-    ]);
-    baseBranch = await detectBaseBranch({
-      workspace: config.workspace,
-      remote: config.remote,
-      candidates: [config.preferredBaseBranch, ...config.portTargets],
-    });
-    openDirectMr = config.portTargets.includes(baseBranch);
-    if (openDirectMr) config.targetBranch = baseBranch;
-    portTargets = config.portTargets.filter((target) => target !== baseBranch);
-    if (!config.dryRun && !config.pageId) {
-      const ticket = await resolveTicketContext({
-        workspace: config.workspace,
-        rootWorkspace: config.rootWorkspace,
-        branch: currentBranch,
-        worktreePath: config.workspace,
-      });
-      config.pageId = String(ticket?.pageId || '').trim();
-      if (!config.pageId) {
-        fail(
-          'Could not resolve the Notion page id for this branch. Re-run with --page-id <notion-page-id>.',
-        );
-      }
-    }
-  } else if (!config.pushOnly) {
+  if (config.port) assertPortableSourceBranch(currentBranch, config.portTargets);
+  if (!config.pushOnly) {
     if (config.reviewerIds.length === 0) {
       fail(
-        'GITLAB_REVIEWER_IDS is required to assign reviewers on the MR. Use the GitLab user IDs for the reviewers.',
+        'GITLAB_REVIEWER_IDS is required to assign reviewers on the MRs. Use the GitLab user IDs for the reviewers.',
       );
     }
     // Ticket branches are cut from the target; a branch cut from another long-lived
     // branch would drag its history into the MR.
-    const baseCandidates = [...new Set([config.targetBranch, 'dev', 'main', 'acceptance'])];
+    const baseCandidates = [
+      ...new Set([config.targetBranch, ...(config.port ? config.portTargets : []), 'dev', 'main', 'acceptance']),
+    ];
     try {
       await fetchBranches(config.workspace, config.remote, baseCandidates);
     } catch {
-      await fetchBranches(config.workspace, config.remote, [config.targetBranch]);
+      await fetchBranches(config.workspace, config.remote, [
+        config.targetBranch,
+        ...(config.port ? config.portTargets : []),
+      ]);
     }
     baseBranch = await detectBaseBranch({
       workspace: config.workspace,
@@ -664,23 +623,22 @@ async function main(argv = process.argv) {
           `Cut a new branch from ${config.remote}/${config.targetBranch} and cherry-pick the ticket commits onto it.`,
       );
     }
-    if (config.setStatus && !config.dryRun) {
-      if (!config.notionToken) {
-        fail('NOTION_API_TOKEN is required to set the ticket status after the MR is opened (or pass --set-status none).');
-      }
-      if (!config.pageId) {
-        const ticket = await resolveTicketContext({
-          workspace: config.workspace,
-          rootWorkspace: config.rootWorkspace,
-          branch: currentBranch,
-          worktreePath: config.workspace,
-        });
-        config.pageId = String(ticket?.pageId || '').trim();
-        if (!config.pageId) {
-          fail(
-            'Could not resolve the Notion page id for this branch. Re-run with --page-id <notion-page-id> (or --set-status none).',
-          );
-        }
+    if (config.port) portTargets = config.portTargets.filter((target) => target !== baseBranch);
+    if (config.setStatus && !config.dryRun && !config.notionToken) {
+      fail('NOTION_API_TOKEN is required to set the ticket status after the MR is opened (or pass --set-status none).');
+    }
+    if (!config.dryRun && !config.pageId && (config.setStatus || config.port || config.watch)) {
+      const ticket = await resolveTicketContext({
+        workspace: config.workspace,
+        rootWorkspace: config.rootWorkspace,
+        branch: currentBranch,
+        worktreePath: config.workspace,
+      });
+      config.pageId = String(ticket?.pageId || '').trim();
+      if (!config.pageId && config.setStatus) {
+        fail(
+          'Could not resolve the Notion page id for this branch. Re-run with --page-id <notion-page-id> (or --set-status none).',
+        );
       }
     }
   }
@@ -705,14 +663,12 @@ async function main(argv = process.argv) {
     if (!Number.isFinite(aheadCount)) aheadCount = 0;
   }
 
-  const willPush = openDirectMr && (!remoteBranchExists || aheadCount > 0);
-  const pushCommand = !openDirectMr
-    ? `(skip push: cut from ${baseBranch}; delivered through port MRs)`
-    : !remoteBranchExists
-      ? `git push -u ${config.remote} HEAD`
-      : aheadCount > 0
-        ? `git push ${config.remote} HEAD`
-        : '(skip push: remote branch up to date)';
+  const willPush = !remoteBranchExists || aheadCount > 0;
+  const pushCommand = !remoteBranchExists
+    ? `git push -u ${config.remote} HEAD`
+    : aheadCount > 0
+      ? `git push ${config.remote} HEAD`
+      : '(skip push: remote branch up to date)';
 
   let mrUrl = '';
   let mrCreated = false;
@@ -733,7 +689,7 @@ async function main(argv = process.argv) {
     }
   }
 
-  if (!config.pushOnly && openDirectMr) {
+  if (!config.pushOnly) {
     if (!config.gitlabToken && !config.dryRun) {
       fail('GITLAB_TOKEN is required to create merge requests (or use --push-only true).');
     }
@@ -759,12 +715,10 @@ async function main(argv = process.argv) {
         `[dry-run] MR create: source=${currentBranch} target=${config.targetBranch} title="${title}"`,
         colors.yellow,
       );
-      if (!config.port) {
-        print(
-          `[dry-run] MR assignee=creator; reviewers=${config.reviewerIds.join(',')}`,
-          colors.yellow,
-        );
-      }
+      print(
+        `[dry-run] MR assignee=creator; reviewers=${config.reviewerIds.join(',')}`,
+        colors.yellow,
+      );
       if (missingMrCopy) print(`[dry-run] ${mrCopyHint}`, colors.yellow);
       if (config.autoMerge) {
         print('[dry-run] MR auto-merge: enable when pipeline succeeds', colors.yellow);
@@ -786,7 +740,7 @@ async function main(argv = process.argv) {
         const authorId = Number(existingList[0]?.author?.id || 0);
         const updateBody = {
           ...(authorId ? { assignee_ids: [authorId] } : {}),
-          ...(!config.port ? { reviewer_ids: config.reviewerIds } : {}),
+          reviewer_ids: config.reviewerIds,
         };
         if (mrIid && Object.keys(updateBody).length > 0) {
           await gitlabRequest(config, `/projects/${projectRef}/merge_requests/${mrIid}`, {
@@ -805,7 +759,7 @@ async function main(argv = process.argv) {
             title,
             description,
             assignee_ids: [creatorId],
-            ...(!config.port ? { reviewer_ids: config.reviewerIds } : {}),
+            reviewer_ids: config.reviewerIds,
             remove_source_branch: false,
           },
         });
@@ -840,7 +794,7 @@ async function main(argv = process.argv) {
   }
 
   let watchEntry = null;
-  if (config.watch && !config.dryRun && !config.pushOnly && openDirectMr && mrIid) {
+  if (config.watch && !config.dryRun && !config.pushOnly && mrIid) {
     if (!config.pageId) {
       const ticket = await resolveTicketContext({
         workspace: config.workspace,
@@ -850,18 +804,22 @@ async function main(argv = process.argv) {
       });
       config.pageId = String(ticket?.pageId || '').trim();
     }
+    // mr-watch re-runs the port after it pushes review fixes, so the port MRs get them too.
     watchEntry = await registerWatchedMr(config.rootWorkspace, {
       iid: mrIid,
       url: mrUrl,
+      title: config.mrTitle,
       branch: currentBranch,
       targetBranch: config.targetBranch,
       pageId: config.pageId,
       worktreePath: config.workspace,
+      baseBranch,
+      portTargets: portTargets.length > 0 ? portTargets : null,
     });
   }
 
   let portResult = null;
-  if (config.port) {
+  if (config.port && portTargets.length > 0) {
     if (!config.dryRun && mrUrl) {
       print(`${config.targetBranch} MR: ${mrUrl}`, colors.green);
     }
@@ -895,8 +853,16 @@ async function main(argv = process.argv) {
     }
   }
 
+  let portWatchEntries = [];
+  if (config.watch && !config.dryRun && portResult) {
+    portWatchEntries = await registerPortMrs(config.rootWorkspace, portResult.ports, {
+      pageId: config.pageId,
+      title: config.mrTitle,
+    });
+  }
+
   let statusResult = null;
-  if (!config.port && !config.pushOnly && config.setStatus) {
+  if (!portResult && !config.pushOnly && config.setStatus) {
     if (config.dryRun) {
       print(
         `[dry-run] Notion status: ${config.setStatus} (page ${config.pageId || 'resolved from branch'})`,
@@ -921,7 +887,7 @@ async function main(argv = process.argv) {
     pushed: config.dryRun ? null : willPush,
     pushCommand,
     baseBranch: baseBranch || null,
-    targetBranch: openDirectMr ? config.targetBranch : null,
+    targetBranch: config.targetBranch,
     pushOnly: config.pushOnly,
     autoMerge: config.pushOnly ? null : config.autoMerge,
     autoMergeEnabled:
@@ -932,9 +898,9 @@ async function main(argv = process.argv) {
     mrCreated: config.pushOnly ? null : config.dryRun ? null : mrCreated,
     mrIid: config.pushOnly ? null : mrIid,
     mrUrl: config.pushOnly ? null : mrUrl || null,
-    reviewerIds: config.pushOnly || config.port ? null : config.reviewerIds,
+    reviewerIds: config.pushOnly ? null : config.reviewerIds,
     pageId: config.pageId || null,
-    statusValue: config.port || config.pushOnly ? null : config.setStatus || null,
+    statusValue: portResult || config.pushOnly ? null : config.setStatus || null,
     statusUpdated: statusResult ? statusResult.updated : null,
     watched: watchEntry ? true : null,
     port: portResult,
@@ -953,9 +919,7 @@ async function main(argv = process.argv) {
     colors.green,
   );
   print(`push: ${output.pushCommand}`, output.pushed ? colors.green : colors.dim);
-  if (!openDirectMr) {
-    print(`MR to ${baseBranch}: skipped (ticket branches cut from ${baseBranch} ship through ports)`, colors.dim);
-  } else if (!config.pushOnly) {
+  if (!config.pushOnly) {
     if (config.dryRun) {
       print('MR: dry-run preview complete', colors.yellow);
     } else if (output.mrUrl) {
@@ -963,9 +927,7 @@ async function main(argv = process.argv) {
     } else {
       print('MR: created but URL missing from API response', colors.yellow);
     }
-    if (!config.port) {
-      print(`Reviewers: ${config.reviewerIds.join(', ')} (assignee: MR creator)`, colors.dim);
-    }
+    print(`Reviewers: ${config.reviewerIds.join(', ')} (assignee: MR creator)`, colors.dim);
     if (!config.dryRun) {
       if (!config.autoMerge) {
         print('Auto-merge: off', colors.dim);
@@ -997,6 +959,12 @@ async function main(argv = process.argv) {
     );
   }
   if (portResult) printPortSummary(portResult);
+  for (const entry of portWatchEntries) {
+    print(
+      `Watching port MR !${entry.iid} (${entry.targetBranch}): it merges once approved; the ticket status follows the ${config.targetBranch} deploy only.`,
+      colors.dim,
+    );
+  }
   return 0;
 }
 

@@ -8,7 +8,9 @@
  * - creates or reuses a GitLab MR toward GITLAB_TARGET_BRANCH
  * - title/description come from the meetric-mr-create skill (--mr-title, --mr-description-file)
  * - assigns configured GitLab reviewers
- * - registers the MR with `notion-auto mr-watch` when GITLAB_MR_WATCH=true
+ * - ports the commits to the other GITLAB_PORT_TARGETS branches (default: `<branch>-dev` into dev)
+ *   with their own MRs, like `notion-auto done` (--port false skips it)
+ * - registers the MRs with `notion-auto mr-watch` when GITLAB_MR_WATCH=true
  */
 
 import process from 'process';
@@ -16,7 +18,8 @@ import path from 'path';
 import { spawn } from 'child_process';
 import fs from 'fs/promises';
 import { resolveMrDescriptionArg, resolveTicketContext } from './notion-mr-description.js';
-import { registerWatchedMr } from './notion-mr-watch.js';
+import { registerPortMrs, registerWatchedMr } from './notion-mr-watch.js';
+import { parsePortTargets, printPortSummary, runPort } from './notion-port.js';
 
 const DEFAULT_GIT_REMOTE = 'origin';
 const DEFAULT_TARGET_BRANCH = 'acceptance';
@@ -178,6 +181,8 @@ async function loadLocalEnv(args, workspace, rootWorkspace) {
     'GITLAB_TARGET_BRANCH',
     'GITLAB_REMOTE',
     'GITLAB_REVIEWER_IDS',
+    'GITLAB_PORT',
+    'GITLAB_PORT_TARGETS',
     'NOTION_AGENT_GIT_REMOTE',
     'NOTION_PUSH_COMMIT_MESSAGE',
     'GITLAB_MR_AUTHOR_ID',
@@ -294,6 +299,7 @@ function printUsage() {
   print('  --mr-description "<text>"');
   print('  --mr-description-file <path> (required for a new MR unless --mr-description; Markdown file)');
   print('  --watch true|false (default GITLAB_MR_WATCH; hand the MR to notion-auto mr-watch)');
+  print('  --port true|false (default GITLAB_PORT, then true: port to the other GITLAB_PORT_TARGETS)');
   print('  --env-file <path>');
   print('  --dry-run true|false');
   print('  --json true|false');
@@ -366,6 +372,13 @@ async function main(argv = process.argv) {
       getOptionalArg(args, 'watch', process.env.GITLAB_MR_WATCH || loadedEnv.values.GITLAB_MR_WATCH || 'false'),
       false,
     ),
+    port: parseBoolean(
+      getOptionalArg(args, 'port', process.env.GITLAB_PORT || loadedEnv.values.GITLAB_PORT || 'true'),
+      true,
+    ),
+    portTargets: parsePortTargets(
+      process.env.GITLAB_PORT_TARGETS || loadedEnv.values.GITLAB_PORT_TARGETS || '',
+    ),
     dryRun: parseBoolean(getOptionalArg(args, 'dry-run', 'false'), false),
     json: parseBoolean(getOptionalArg(args, 'json', 'false'), false),
   };
@@ -427,6 +440,8 @@ async function main(argv = process.argv) {
   let mrUrl = '';
   let mrIid = null;
   let mrCreated = null;
+  let portMrTitle = title;
+  let portMrDescription = description;
   if (!config.dryRun) {
     const existing = await gitlabRequest(
       config,
@@ -449,6 +464,8 @@ async function main(argv = process.argv) {
       );
       mrUrl = String(updated.web_url || mrUrl).trim();
       mrCreated = false;
+      portMrTitle = portMrTitle || String(existingMr.title || '');
+      portMrDescription = portMrDescription || String(existingMr.description || '');
     } else {
       if (!title || !description) fail(`Branch pushed, no MR opened. ${mrCopyHint}`);
       const creatorId = await resolveGitlabCurrentUserId(config);
@@ -470,23 +487,65 @@ async function main(argv = process.argv) {
     }
   }
 
-  let watched = null;
-  if (config.watch && !config.dryRun && mrIid) {
+  const portTargets = config.port
+    ? config.portTargets.filter((target) => target !== config.targetBranch)
+    : [];
+  let pageId = '';
+  if (!config.dryRun && (config.watch || portTargets.length > 0)) {
     const ticket = await resolveTicketContext({
       workspace: config.workspace,
       rootWorkspace: config.rootWorkspace,
       branch,
       worktreePath: config.workspace,
     });
+    pageId = String(ticket?.pageId || '').trim();
+  }
+
+  let watched = null;
+  if (config.watch && !config.dryRun && mrIid) {
     await registerWatchedMr(config.rootWorkspace, {
       iid: mrIid,
       url: mrUrl,
+      title: portMrTitle,
       branch,
       targetBranch: config.targetBranch,
-      pageId: String(ticket?.pageId || '').trim(),
+      pageId,
       worktreePath: config.workspace,
+      baseBranch: config.targetBranch,
+      portTargets: portTargets.length > 0 ? portTargets : null,
     });
     watched = true;
+  }
+
+  let portResult = null;
+  if (portTargets.length > 0) {
+    try {
+      portResult = await runPort({
+        workspace: config.workspace,
+        rootWorkspace: config.rootWorkspace,
+        sourceBranch: branch,
+        remote: config.remote,
+        baseBranch: config.targetBranch,
+        targets: portTargets,
+        reviewerIds: config.reviewerIds,
+        setStatus: '',
+        pageId,
+        statusPropertyName: 'Status',
+        acceptPortAsIs: false,
+        mrTitle: portMrTitle,
+        mrDescription: portMrDescription,
+        gitlabToken: config.gitlabToken,
+        gitlabProjectId: config.gitlabProjectId,
+        gitlabApiUrl: config.gitlabApiUrl,
+        dryRun: config.dryRun,
+      });
+    } catch (error) {
+      const prefix = mrUrl ? `${config.targetBranch} MR is open (${mrUrl}). ` : '';
+      fail(`${prefix}${error?.message || error}`);
+    }
+    if (config.watch && !config.dryRun) {
+      await registerPortMrs(config.rootWorkspace, portResult.ports, { pageId, title: portMrTitle });
+    }
   }
 
   const output = {
@@ -502,6 +561,7 @@ async function main(argv = process.argv) {
     mrIid,
     mrUrl: mrUrl || null,
     watched,
+    port: portResult,
   };
 
   if (config.json) {
@@ -518,6 +578,7 @@ async function main(argv = process.argv) {
     print(`reviewers: ${config.reviewerIds.join(', ')}`, colors.green);
     if (watched) print(`watching MR !${mrIid} (notion-auto mr-watch)`, colors.dim);
   }
+  if (portResult) printPortSummary(portResult);
   return 0;
 }
 

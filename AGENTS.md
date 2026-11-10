@@ -17,11 +17,11 @@ These values cannot be inferred reliably. Ask the user (or read from an existing
 | `NOTION_API_TOKEN` | Secret; usually from Notion admin or user's integration |
 | `NOTION_DATABASE_ID` | Workspace-specific ticket database |
 | `NOTION_DATA_SOURCE_ID` | Only when database has multiple data sources |
-| `NOTION_TRIGGER_STATUS` | Must match **exact** status option text in Notion |
+| `NOTION_TRIGGER_STATUS` | Must match **exact** status option text in Notion (team board: `In progress`) |
 | `NOTION_STATUS_PROPERTY` | Property name in their database (often `Status`) |
 | `NOTION_ASSIGNEE_PROPERTY` | Property name in their database (often `Assignee` or `Assigned To`) |
 | `NOTION_ASSIGNEE_IDS` | Notion user UUID(s) allowed to trigger automation |
-| `NOTION_AGENT_GIT_BASE_BRANCH` | Branch ticket branches are cut from (`acceptance` while `dev` is out of use) |
+| `NOTION_AGENT_GIT_BASE_BRANCH` | Branch ticket branches are cut from (`acceptance`; `done` also ports the work to `dev`) |
 
 Optional (only if using GitLab done/push flows):
 
@@ -115,7 +115,7 @@ Please provide or confirm these values for .notion.local:
 4. Exact trigger status option text (e.g. "In progress")
 5. Assignee property name (e.g. "Assigned To")
 6. Your Notion user ID(s) for NOTION_ASSIGNEE_IDS
-7. Git base branch for new ticket branches ("acceptance" while dev is out of use)
+7. Git base branch for new ticket branches ("acceptance"; work is ported to dev as well)
 
 Also confirm:
 - The integration is shared with the ticket database
@@ -141,7 +141,7 @@ NOTION_TRIGGER_STATUS="..."          # exact match, case-sensitive
 NOTION_STATUS_PROPERTY="Status"
 NOTION_ASSIGNEE_PROPERTY="Assigned To"
 NOTION_ASSIGNEE_IDS="uuid-here"
-NOTION_AGENT_GIT_BASE_BRANCH="acceptance"    # dev is out of use: cut from latest acceptance; one MR into acceptance
+NOTION_AGENT_GIT_BASE_BRANCH="acceptance"    # cut from latest acceptance; done opens the acceptance MR + a <branch>-dev port MR
 NOTION_AGENT_CREATE_CHAT="false"
 NOTION_AGENT_MODEL="composer-2.5"             # script-driven agent only; IDE chat = user's model
 ```
@@ -211,10 +211,10 @@ If user wants push + MR, add to `.notion.local`:
 GITLAB_TOKEN="glpat-..."          # the MR author's token (GitLab makes the token owner the author)
 GITLAB_TARGET_BRANCH="acceptance"
 GITLAB_MR_AUTHOR_ID="12345"
-NOTION_DEPLOYING_STATUS="Pending Deployment Accept"
+NOTION_CLEANUP_STATUS="Done(Not released)"
 ```
 
-`dev` is out of use until further notice. Every ticket branch is cut from the latest `acceptance`, and there are no `dev` or `main` ports.
+Every ticket ships to both `acceptance` and `dev`. The ticket branch is cut from the latest `acceptance`; `done` ports its commits to `dev` (`GITLAB_PORT_TARGETS`, default `acceptance,dev`).
 
 Then after implementation, from the acceptance-based ticket worktree:
 
@@ -222,7 +222,7 @@ Then after implementation, from the acceptance-based ticket worktree:
 notion-auto done --mr-title "<title>" --mr-description-file .notion/mr-description.md
 ```
 
-It checks the branch was cut from `acceptance`, checks the token belongs to `GITLAB_MR_AUTHOR_ID`, pushes the branch, opens one MR into `acceptance`, sets the MR creator as Assignee, assigns `GITLAB_REVIEWER_IDS` as reviewers, sets the ticket status to `Pending Deployment Accept`, and (with `GITLAB_MR_WATCH=true`) hands the MR to `notion-auto mr-watch`.
+It checks the branch was cut from `acceptance` and the token belongs to `GITLAB_MR_AUTHOR_ID`. Then it pushes the branch and opens the MR into `acceptance`. It cherry-picks the commits onto `<branch>-dev` (cut from the latest `dev`) and opens the MR into `dev`. On both MRs it sets the MR creator as Assignee and assigns `GITLAB_REVIEWER_IDS` as reviewers. It leaves the ticket `In progress`, and (with `GITLAB_MR_WATCH=true`) hands both MRs to `notion-auto mr-watch`. On a cherry-pick conflict it stops with the port worktree path: resolve there, `git cherry-pick --continue`, and re-run `done`.
 
 Configure the reviewers (numeric GitLab user IDs for Goran and Stefan):
 
@@ -232,7 +232,7 @@ GITLAB_REVIEWER_IDS="12345,67890"
 
 Agents must write the MR title and description by following the `meetric-mr-create` skill, show them to the user, then pass them with `--mr-title "<title>" --mr-description-file .notion/mr-description.md`. The toolkit no longer generates MR text: without both, `done` and `push` refuse to open a new MR.
 
-`notion-auto push --message "Implement ticket changes"` is the shortcut that also commits: it commits all current changes, pushes, creates or reuses the MR, sets the creator as Assignee, assigns the reviewers, needs the same `--mr-title` / `--mr-description-file` flags, and registers the MR with `mr-watch`.
+`notion-auto push --message "Implement ticket changes"` is the shortcut that also commits: it commits all current changes, pushes, creates or reuses the MR, ports to `dev` like `done`, sets the creator as Assignee, assigns the reviewers, needs the same `--mr-title` / `--mr-description-file` flags, and registers the MRs with `mr-watch`.
 
 ### Phase 7 — MR watch (fix, merge, report the deploy)
 
@@ -240,15 +240,15 @@ Agents must write the MR title and description by following the `meetric-mr-crea
 GITLAB_MR_WATCH="true"
 GITLAB_MR_WATCH_AGENT="claude"
 GITLAB_DEPLOY_JOB_NAME="deploy-acceptance"
-NOTION_DEPLOYED_STATUS="Fix Deployed Accept"
+NOTION_DEPLOYED_STATUS="Done(Not released)"
 NOTION_DEPLOYED_COMMENT="Live on acceptance"
 NOTION_DEPLOYED_MENTION_IDS="<Ognjen's Notion user id>"
 ```
 
 The bridge then runs `notion-auto mr-watch` on two timers:
 
-- Every 5 minutes (`GITLAB_MR_WATCH_REVIEW_INTERVAL_SECONDS`): unresolved review threads go to the agent in the ticket worktree. The watcher pushes its commits, replies on each thread, and resolves the fixed ones; threads the agent declines stay open for a person. When no thread is open, a reviewer approved after the last automatic fix, and the pipeline passed, it merges the MR.
-- Every 15 minutes (`GITLAB_MR_WATCH_DEPLOY_INTERVAL_SECONDS`) after the merge: once `GITLAB_DEPLOY_JOB_NAME` succeeded in an `acceptance` pipeline that contains the merge commit, it comments "Live on acceptance" on the ticket mentioning `NOTION_DEPLOYED_MENTION_IDS` and sets the status to `Fix Deployed Accept`.
+- Every 5 minutes (`GITLAB_MR_WATCH_REVIEW_INTERVAL_SECONDS`): unresolved review threads on the acceptance MR go to the agent in the ticket worktree. The watcher pushes its commits, cherry-picks them onto the `-dev` port MR, replies on each thread, and resolves the fixed ones; threads the agent declines (and threads on the dev MR) stay open for a person. When an MR has no open thread, a reviewer approved after the last automatic fix, and the pipeline passed, it merges that MR. The acceptance and dev MRs merge independently.
+- Every 15 minutes (`GITLAB_MR_WATCH_DEPLOY_INTERVAL_SECONDS`) after the acceptance merge: once `GITLAB_DEPLOY_JOB_NAME` succeeded in an `acceptance` pipeline that contains the merge commit, it comments "Live on acceptance" on the ticket mentioning `NOTION_DEPLOYED_MENTION_IDS` and sets the status to `Done(Not released)`, which also removes the ticket worktree. The dev merge never changes the ticket. `Released` is set by hand after the production release.
 
 Without the bridge, run it from cron: `*/5 * * * * notion-auto mr-watch --workspace /path/to/target-repo`. Inspect with `notion-auto mr-watch --list`; register an MR by hand with `notion-auto mr-watch --add --mr-iid <id>`. Agent logs go to `.notion/mr-watch/<iid>.agent.log`.
 

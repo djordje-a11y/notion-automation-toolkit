@@ -50,7 +50,7 @@ try {
 
 const DEFAULT_API_URL = 'https://api.notion.com/v1';
 const DEFAULT_API_VERSION = '2022-06-28';
-const DEFAULT_TRIGGER_STATUS = 'AI work in progress';
+const DEFAULT_TRIGGER_STATUS = 'In progress';
 const DEFAULT_STATUS_PROPERTY = 'Status';
 const DEFAULT_LOCAL_ENV_FILES = ['.notion.local', '.env.local', 'scripts/.notion.local'];
 const DEFAULT_POLL_INTERVAL_SECONDS = 15;
@@ -61,7 +61,7 @@ const DEFAULT_STATE_FILE = '.notion/bridge-state.json';
 const DEFAULT_INITIAL_LOOKBACK_SECONDS = 0;
 const DEFAULT_AGENT_OUTPUT_DIR = '.notion/intake';
 const DEFAULT_CLEANUP_ON_STATUS = true;
-const DEFAULT_CLEANUP_STATUS = 'Fix Deployed Accept';
+const DEFAULT_CLEANUP_STATUS = 'Done(Not released)';
 const DEFAULT_WORKTREE_MODE = false;
 const DEFAULT_WORKTREE_MAP_FILE = '.notion/worktree-map.json';
 const DEFAULT_ACTIVE_TICKETS_FILE = '.notion/active-tickets.md';
@@ -72,7 +72,7 @@ const DEFAULT_ACTIVE_HANDOFFS_FILE = '.notion/active-handoffs.md';
 const DEFAULT_GITLAB_STATUS_SYNC_ON_MERGE = false;
 const DEFAULT_GITLAB_TARGET_BRANCH = 'acceptance';
 const DEFAULT_GITLAB_REMOTE = 'origin';
-const DEFAULT_GITLAB_MERGED_STATUS = 'Fix Deployed Accept';
+const DEFAULT_GITLAB_MERGED_STATUS = 'Done(Not released)';
 const DEFAULT_GITLAB_SYNC_INTERVAL_SECONDS = 30;
 const DEFAULT_GITLAB_REVIEW_ON_ASSIGN = false;
 const DEFAULT_GITLAB_REVIEW_SKIP_OWN = true;
@@ -86,23 +86,14 @@ const DEFAULT_SLACK_REVIEW_WATCH = false;
 const DEFAULT_SLACK_REVIEW_INTERVAL_SECONDS = 60;
 // Ordered earliest -> latest. Merge sync only moves tickets forward to the merged status.
 const DEFAULT_GITLAB_MERGE_SYNC_STATUS_ORDER = [
-  'Not Started',
-  'On hold',
-  'Blocked',
+  'Triage',
+  'Scope',
+  'Backlog',
+  'Ready for dev',
+  'On hold / Blocked',
   'In progress',
-  'Deploying Dev',
-  'Pending Deployment Dev',
-  'Fix Deployed Dev',
-  'Fix Not Working Dev',
-  'Fix Confirmed Dev',
-  'Pending Deployment Accept',
-  'Fix Deployed Accept',
-  'Fix Not Working Accept',
-  'Fix Confirmed Accept',
-  'Pending Deployment Prod',
-  'Fix Deployed Prod',
-  'Fix Confirmed Prod',
-  'Done',
+  'Done(Not released)',
+  'Released',
 ];
 const DEFAULT_ON_MATCH_COMMAND = `node "${path.resolve(
   TOOLKIT_ROOT,
@@ -2150,7 +2141,7 @@ function printUsage() {
   print('  --initial-lookback-seconds 0');
   print('  --output-dir .notion/intake');
   print('  --cleanup-on-status true|false');
-  print('  --cleanup-status "Fix Deployed Dev"');
+  print('  --cleanup-status "Done(Not released)"');
   print('  --worktree-mode true|false');
   print('  --worktree-map-file .notion/worktree-map.json');
   print('  --active-tickets-file .notion/active-tickets.md');

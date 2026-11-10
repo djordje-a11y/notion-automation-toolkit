@@ -5,12 +5,15 @@
  * Follows ticket MRs opened by `notion-auto done` / `notion-auto push` until they are live:
  * - review phase (bridge runs it every GITLAB_MR_WATCH_REVIEW_INTERVAL_SECONDS, default 5 min):
  *   unresolved review threads go to an unattended agent in the ticket worktree; the watcher
- *   pushes its commits, replies on each thread, and resolves the fixed ones. Once no thread is
- *   open, a reviewer approved (after the last fix push), and GitLab reports the MR mergeable,
- *   the MR is merged.
+ *   pushes its commits, replies on each thread, and resolves the fixed ones. When the MR has
+ *   port MRs (`<branch>-dev` opened by `notion-auto done`), the fixes are cherry-picked onto
+ *   them too. Once no thread is open, a reviewer approved (after the last fix push), and GitLab
+ *   reports the MR mergeable, the MR is merged.
  * - deploy phase (default every 15 min): once a successful target-branch pipeline that contains
  *   the merge commit has run the deploy job, comment on the Notion ticket mentioning
- *   NOTION_DEPLOYED_MENTION_IDS and set the ticket to NOTION_DEPLOYED_STATUS.
+ *   NOTION_DEPLOYED_MENTION_IDS and set the ticket to NOTION_DEPLOYED_STATUS (default
+ *   "Done(Not released)"). Port MRs (notifyDeploy: false) are merged the same way but never
+ *   comment or change the ticket status; only the acceptance deploy does.
  *
  * State lives in .notion/mr-watch.json; a lock file keeps passes from overlapping.
  */
@@ -22,6 +25,7 @@ import { constants as fsConstants } from 'fs';
 import fs from 'fs/promises';
 import { fileURLToPath } from 'url';
 import { resolveTicketContext } from './notion-mr-description.js';
+import { runPort } from './notion-port.js';
 
 export const MR_WATCH_STATE_FILE = '.notion/mr-watch.json';
 const MR_WATCH_LOCK_FILE = '.notion/mr-watch.lock';
@@ -35,7 +39,7 @@ const DEFAULT_LOCAL_ENV_FILES = ['.notion.local', '.env.local', 'scripts/.notion
 const DEFAULT_AGENT = 'claude';
 const DEFAULT_MAX_FIX_ROUNDS = 5;
 const DEFAULT_AGENT_TIMEOUT_MINUTES = 30;
-const DEFAULT_DEPLOYED_STATUS = 'Fix Deployed Accept';
+const DEFAULT_DEPLOYED_STATUS = 'Done(Not released)';
 const DEFAULT_DEPLOYED_COMMENT = 'Live on acceptance';
 const AGENTS = new Set(['cursor', 'claude']);
 const PHASES = new Set(['review', 'deploy', 'all']);
@@ -215,6 +219,7 @@ const ENV_KEYS = [
   'GITLAB_MR_WATCH_RESOLVE_FIXED',
   'GITLAB_MR_WATCH_AUTO_MERGE',
   'GITLAB_DEPLOY_JOB_NAME',
+  'GITLAB_REVIEWER_IDS',
   'NOTION_AGENT_GIT_REMOTE',
   'NOTION_API_TOKEN',
   'NOTION_API_URL',
@@ -386,6 +391,26 @@ export async function registerWatchedMr(rootWorkspace, entry) {
   state.mrs[iid] = next;
   await writeWatchState(rootWorkspace, state);
   return next;
+}
+
+// Port MRs (`<branch>-dev`) are merged once approved but never report a deploy:
+// the ticket status follows the MR into the target branch (acceptance) only.
+export async function registerPortMrs(rootWorkspace, ports, { pageId = '', title = '' } = {}) {
+  const entries = [];
+  for (const port of Array.isArray(ports) ? ports : []) {
+    if (!port?.mrIid) continue;
+    const entry = await registerWatchedMr(rootWorkspace, {
+      iid: port.mrIid,
+      url: port.mrUrl,
+      title,
+      branch: port.portBranch,
+      targetBranch: port.targetBranch,
+      pageId,
+      notifyDeploy: false,
+    });
+    if (entry) entries.push(entry);
+  }
+  return entries;
 }
 
 function isProcessAlive(pid) {
@@ -601,7 +626,51 @@ async function runFixAgent(config, entry, threads) {
   return { exitCode, byId };
 }
 
-async function handleReviewThreads(config, entry, pending, projectRef) {
+async function syncPorts(config, entry, mr, worktree) {
+  const targets = (Array.isArray(entry.portTargets) ? entry.portTargets : []).filter(Boolean);
+  if (targets.length === 0) return;
+  const mrReviewers = (mr?.reviewers || []).map((user) => Number(user?.id)).filter((id) => id > 0);
+  try {
+    const result = await runPort({
+      workspace: worktree,
+      rootWorkspace: config.rootWorkspace,
+      sourceBranch: entry.branch,
+      remote: config.remote,
+      baseBranch: entry.baseBranch || entry.targetBranch,
+      targets,
+      reviewerIds: mrReviewers.length > 0 ? mrReviewers : config.reviewerIds,
+      setStatus: '',
+      pageId: entry.pageId || '',
+      statusPropertyName: config.statusPropertyName,
+      acceptPortAsIs: false,
+      mrTitle: String(mr?.title || entry.title || ''),
+      mrDescription: String(mr?.description || ''),
+      gitlabToken: config.gitlabToken,
+      gitlabProjectId: config.projectRef,
+      gitlabApiUrl: config.gitlabApiUrl,
+      notionToken: config.notionToken,
+      notionApiUrl: config.notionApiUrl,
+      notionApiVersion: config.notionApiVersion,
+      dryRun: false,
+    });
+    await registerPortMrs(config.rootWorkspace, result.ports, {
+      pageId: entry.pageId,
+      title: String(mr?.title || entry.title || ''),
+    });
+    for (const port of result.ports) {
+      if (port.skippedBecauseAlreadyOnTarget) continue;
+      print(`MR !${entry.iid}: fix ported to ${port.portBranch} (${port.mrUrl || 'MR URL missing'}).`, colors.green);
+    }
+  } catch (error) {
+    print(
+      `MR !${entry.iid}: fix pushed, but porting it to ${targets.join(', ')} failed; port it by hand ` +
+        `(notion-auto port in ${worktree}): ${error?.message || error}`,
+      colors.yellow,
+    );
+  }
+}
+
+async function handleReviewThreads(config, entry, pending, projectRef, mr) {
   if (entry.fixRounds >= config.maxFixRounds) {
     if (!entry.fixRoundsExhaustedNotified) {
       print(
@@ -614,9 +683,14 @@ async function handleReviewThreads(config, entry, pending, projectRef) {
   }
   const prepared = await prepareWorktree(entry, config);
   if (!prepared.ok) {
-    print(`MR !${entry.iid}: cannot fix threads automatically (${prepared.reason}).`, colors.yellow);
+    // Port MRs have no worktree, so their threads always need a person; say so once.
+    if (entry.lastPrepareFailure !== prepared.reason) {
+      print(`MR !${entry.iid}: cannot fix threads automatically (${prepared.reason}); needs a person.`, colors.yellow);
+    }
+    entry.lastPrepareFailure = prepared.reason;
     return;
   }
+  delete entry.lastPrepareFailure;
   if (config.dryRun) {
     print(`[dry-run] MR !${entry.iid}: would dispatch ${config.agent} for ${pending.length} thread(s).`, colors.yellow);
     return;
@@ -637,6 +711,7 @@ async function handleReviewThreads(config, entry, pending, projectRef) {
     entry.lastFixPushedAt = new Date().toISOString();
     entry.lastFixSha = headAfter;
     print(`MR !${entry.iid}: pushed ${shortSha(headAfter)}.`, colors.green);
+    await syncPorts(config, entry, mr, prepared.worktree);
   }
 
   if (byId.size === 0) {
@@ -675,9 +750,15 @@ async function handleReviewThreads(config, entry, pending, projectRef) {
 }
 
 function markMerged(entry, mr) {
-  entry.phase = 'deploy';
+  entry.phase = entry.notifyDeploy === false ? 'done' : 'deploy';
   entry.mergedAt = String(mr.merged_at || new Date().toISOString());
   entry.mergeSha = String(mr.merge_commit_sha || mr.squash_commit_sha || mr.sha || '');
+}
+
+function mergedMessage(entry) {
+  return entry.notifyDeploy === false
+    ? `no longer watched (port MR; the ticket status follows the main MR's deploy).`
+    : `watching the ${entry.targetBranch} deploy.`;
 }
 
 async function reviewPass(config, entry, projectRef, meId) {
@@ -686,7 +767,7 @@ async function reviewPass(config, entry, projectRef, meId) {
   entry.title = String(mr.title || entry.title || '');
   if (mr.state === 'merged') {
     markMerged(entry, mr);
-    print(`MR !${entry.iid}: merged; watching the ${entry.targetBranch} deploy.`, colors.green);
+    print(`MR !${entry.iid}: merged; ${mergedMessage(entry)}`, colors.green);
     return;
   }
   if (mr.state === 'closed') {
@@ -708,7 +789,7 @@ async function reviewPass(config, entry, projectRef, meId) {
   );
 
   if (pending.length > 0) {
-    await handleReviewThreads(config, entry, pending, projectRef);
+    await handleReviewThreads(config, entry, pending, projectRef, mr);
     return;
   }
   if (open.length > 0) {
@@ -758,7 +839,7 @@ async function reviewPass(config, entry, projectRef, meId) {
   });
   markMerged(entry, merged);
   print(
-    `MR !${entry.iid}: merged into ${mr.target_branch} (approved by ${approvers.map((user) => user.username).join(', ')}).`,
+    `MR !${entry.iid}: merged into ${mr.target_branch} (approved by ${approvers.map((user) => user.username).join(', ')}); ${mergedMessage(entry)}`,
     colors.green,
   );
 }
@@ -834,6 +915,10 @@ async function setNotionStatus(config, pageId, targetStatus) {
 }
 
 async function deployPass(config, entry, projectRef) {
+  if (entry.notifyDeploy === false) {
+    entry.phase = 'done';
+    return;
+  }
   if (!entry.mergeSha || !entry.mergedAt) {
     const mr = await gitlabRequest(config, `/projects/${projectRef}/merge_requests/${entry.iid}`);
     markMerged(entry, mr);
@@ -906,6 +991,7 @@ async function resolveConfig(args, workspace) {
     deployedComment: value('NOTION_DEPLOYED_COMMENT', DEFAULT_DEPLOYED_COMMENT),
     mentionIds: parseList(value('NOTION_DEPLOYED_MENTION_IDS')),
     deployJobName: value('GITLAB_DEPLOY_JOB_NAME', `deploy-${targetBranch}`),
+    reviewerIds: parseList(value('GITLAB_REVIEWER_IDS')).map(Number).filter((id) => Number.isSafeInteger(id) && id > 0),
     agent,
     agentCommand: value(
       'GITLAB_MR_WATCH_AGENT_COMMAND',
@@ -993,7 +1079,8 @@ async function main(argv = process.argv) {
     const rows = Object.values(state.mrs);
     if (rows.length === 0) print('No watched MRs.', colors.dim);
     for (const entry of rows) {
-      print(`!${entry.iid} ${entry.phase.padEnd(7)} ${entry.branch} -> ${entry.targetBranch}  fixes=${entry.fixRounds || 0}  ${entry.url || ''}`);
+      const kind = entry.notifyDeploy === false ? '  (port)' : '';
+      print(`!${entry.iid} ${entry.phase.padEnd(7)} ${entry.branch} -> ${entry.targetBranch}${kind}  fixes=${entry.fixRounds || 0}  ${entry.url || ''}`);
     }
     return 0;
   }

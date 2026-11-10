@@ -185,7 +185,8 @@ NOTION_AGENT_RULES_FILE=".notion/agent-rules.md"
 # NOTION_QA_CONFIRM_TEXT="If it works as described, reply to this comment with \"Confirmed on acceptance\". ..."
 # Comma-separated Notion user ids to mention (Ognjen for this team).
 # NOTION_DEPLOYED_MENTION_IDS="00000000-0000-0000-0000-000000000000"
-# Optional override; $MR_WATCH_THREADS_FILE / $MR_WATCH_RESULT_FILE are set for the command:
+# Optional override; $MR_WATCH_PROMPT (the full instructions), $MR_WATCH_THREADS_FILE and
+# $MR_WATCH_RESULT_FILE are set for the command. Pass the prompt as "$MR_WATCH_PROMPT", never inline:
 # GITLAB_MR_WATCH_AGENT_COMMAND='...'
 # Merge->Notion status sync is OFF by default (mr-watch handles the status after the deploy).
 # Enable only if you want "Done(Not released)" right after the MR merge. Sync is one-shot and

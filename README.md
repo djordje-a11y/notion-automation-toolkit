@@ -308,7 +308,7 @@ The bridge (`notion-auto start`) runs the passes; output shows up prefixed with 
 
 Other commands: `notion-auto mr-watch --list`, `notion-auto mr-watch --add --mr-iid <id>` (watch an MR opened another way), `--dry-run true`. State lives in `.notion/mr-watch.json`, agent logs in `.notion/mr-watch/<iid>.agent.log`.
 
-The Claude agent runs with `--permission-mode acceptEdits` and a fixed tool list: file tools, `git status|diff|log|show|add|commit`, and `npx tsc|eslint|vitest run|jest`. `git push` and the GitLab/Notion MCP servers are blocked. Override with `GITLAB_MR_WATCH_AGENT_COMMAND`.
+The Claude agent runs with `--permission-mode acceptEdits` and a fixed tool list: file tools, `git status|diff|log|show|add|commit`, and `npx tsc|eslint|vitest run|jest`. `git push` and the GitLab/Notion MCP servers are blocked. Override with `GITLAB_MR_WATCH_AGENT_COMMAND`; the instructions are in `$MR_WATCH_PROMPT`, so pass `"$MR_WATCH_PROMPT"` rather than pasting the prompt into the command.
 
 ## Reviewer Push Flow
 

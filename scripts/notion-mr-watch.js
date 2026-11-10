@@ -59,9 +59,11 @@ const FIX_AGENT_PROMPT =
   'Run only the focused checks that cover your change. Commit your changes with a conventional message (fix: ..., refactor: ...). ' +
   'Do not push, do not talk to GitLab or Notion, and do not touch unrelated code. ' +
   'Finally write JSON to $MR_WATCH_RESULT_FILE: {"threads":[{"id":"<thread id>","status":"fixed"|"not_fixed","reply":"<one or two plain sentences for the reviewer>"}]} with one entry per thread.';
-const DEFAULT_CURSOR_FIX_COMMAND = `cursor-agent --force --print --trust --workspace "$PWD" "${FIX_AGENT_PROMPT}"`;
+// The prompt reaches the agent through $MR_WATCH_PROMPT, never pasted into the command: its JSON
+// example holds double quotes and `<thread id>`, which bash would read as a redirect.
+const DEFAULT_CURSOR_FIX_COMMAND = 'cursor-agent --force --print --trust --workspace "$PWD" "$MR_WATCH_PROMPT"';
 const DEFAULT_CLAUDE_FIX_COMMAND = [
-  `"$MR_WATCH_CLAUDE_BIN" -p "${FIX_AGENT_PROMPT}"`,
+  '"$MR_WATCH_CLAUDE_BIN" -p "$MR_WATCH_PROMPT"',
   '--permission-mode acceptEdits',
   '--allowedTools "Read" "Edit" "Write" "Glob" "Grep" "Skill"',
   '"Bash(git status:*)" "Bash(git diff:*)" "Bash(git log:*)" "Bash(git show:*)" "Bash(git add:*)" "Bash(git commit:*)"',
@@ -568,6 +570,10 @@ async function prepareWorktree(entry, config) {
   return { ok: true, worktree };
 }
 
+export function fixAgentPrompt(vars) {
+  return FIX_AGENT_PROMPT.replace(/\$(MR_WATCH_[A-Z_]+)/g, (match, key) => (key in vars ? String(vars[key]) : match));
+}
+
 async function runFixAgent(config, entry, threads) {
   const worktree = entry.worktreePath;
   const iid = entry.iid;
@@ -592,12 +598,16 @@ async function runFixAgent(config, entry, threads) {
       fail('Claude Code binary not found. Install the Claude Code CLI or set GITLAB_REVIEW_CLAUDE_BIN.');
     }
   }
-  const env = {
-    ...process.env,
+  const vars = {
     MR_WATCH_THREADS_FILE: threadsFile,
     MR_WATCH_RESULT_FILE: resultFile,
     MR_WATCH_MR_IID: String(iid),
     MR_WATCH_BRANCH: entry.branch,
+  };
+  const env = {
+    ...process.env,
+    ...vars,
+    MR_WATCH_PROMPT: fixAgentPrompt(vars),
     ...(claudeBin ? { MR_WATCH_CLAUDE_BIN: claudeBin } : {}),
   };
   if (config.agent === 'cursor') delete env.CURSOR_API_KEY;

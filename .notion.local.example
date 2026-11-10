@@ -175,6 +175,9 @@ NOTION_AGENT_RULES_FILE=".notion/agent-rules.md"
 # GITLAB_MR_WATCH_AUTO_MERGE="true"
 # GITLAB_DEPLOY_JOB_NAME="deploy-acceptance"
 # NOTION_DEPLOYED_STATUS="Done(Not released)"
+# mr-watch never moves a ticket backwards: it skips (no comment, no status change) a ticket that is
+# already at/after NOTION_DEPLOYED_STATUS or in a status outside this ladder (Cancelled, Duplicate).
+# NOTION_STATUS_ORDER="Triage|Scope|Backlog|Ready for dev|On hold / Blocked|In progress|Done(Not released)|Released"
 # NOTION_DEPLOYED_COMMENT="Live on acceptance"
 # Comma-separated Notion user ids to mention (Ognjen for this team).
 # NOTION_DEPLOYED_MENTION_IDS="00000000-0000-0000-0000-000000000000"

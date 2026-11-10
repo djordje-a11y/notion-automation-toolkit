@@ -226,6 +226,8 @@ const ENV_KEYS = [
   'NOTION_API_VERSION',
   'NOTION_STATUS_PROPERTY',
   'NOTION_DEPLOYED_STATUS',
+  'NOTION_STATUS_ORDER',
+  'GITLAB_MERGE_SYNC_STATUS_ORDER',
   'NOTION_DEPLOYED_COMMENT',
   'NOTION_DEPLOYED_MENTION_IDS',
 ];
@@ -892,6 +894,43 @@ async function postDeployedComment(config, entry) {
   });
 }
 
+export const DEFAULT_STATUS_ORDER = [
+  'Triage',
+  'Scope',
+  'Backlog',
+  'Ready for dev',
+  'On hold / Blocked',
+  'In progress',
+  'Done(Not released)',
+  'Released',
+];
+
+function statusRank(status, order) {
+  const needle = normalize(status);
+  if (!needle) return -1;
+  return order.findIndex((item) => normalize(item) === needle);
+}
+
+export function canAdvanceStatus(currentStatus, targetStatus, order = DEFAULT_STATUS_ORDER) {
+  const targetRank = statusRank(targetStatus, order);
+  if (targetRank < 0) return { allowed: false, reason: `target status '${targetStatus}' is not in the status order` };
+  if (!String(currentStatus || '').trim()) return { allowed: true, reason: 'ticket has no status' };
+  const currentRank = statusRank(currentStatus, order);
+  if (currentRank < 0) return { allowed: false, reason: `current status '${currentStatus}' is not in the status order` };
+  if (currentRank >= targetRank) return { allowed: false, reason: 'ticket is already at or past the deployed status' };
+  return { allowed: true, reason: 'advance' };
+}
+
+async function readNotionStatus(config, pageId) {
+  const page = await notionRequest(config, `/pages/${encodeURIComponent(pageId)}`);
+  const match = Object.entries(page?.properties || {}).find(
+    ([name]) => normalize(name) === normalize(config.statusPropertyName),
+  );
+  if (!match) fail(`Status property "${config.statusPropertyName}" not found on the ticket.`);
+  const property = match[1];
+  return String((property.type === 'status' ? property.status?.name : property.select?.name) || '').trim();
+}
+
 async function setNotionStatus(config, pageId, targetStatus) {
   const page = await notionRequest(config, `/pages/${encodeURIComponent(pageId)}`);
   const match = Object.entries(page?.properties || {}).find(
@@ -915,9 +954,24 @@ async function setNotionStatus(config, pageId, targetStatus) {
 }
 
 async function deployPass(config, entry, projectRef) {
-  if (entry.notifyDeploy === false) {
+  // Only the MR into the configured target branch (acceptance) reports a deploy. Port MRs and
+  // entries registered before ports were tagged (e.g. old `-dev` MRs) just stop being watched.
+  if (entry.notifyDeploy === false || (entry.targetBranch && entry.targetBranch !== config.targetBranch)) {
     entry.phase = 'done';
     return;
+  }
+  // Never move a ticket backwards: if it already reached the deployed status or anything after
+  // it (Released), or sits in a status outside the ladder (Cancelled, Duplicate), leave the
+  // ticket alone, post nothing, and stop watching.
+  if (entry.pageId && !config.dryRun) {
+    const current = await readNotionStatus(config, entry.pageId);
+    const check = canAdvanceStatus(current, config.deployedStatus, config.statusOrder);
+    if (!check.allowed) {
+      entry.phase = 'done';
+      entry.deploySkippedReason = check.reason;
+      print(`MR !${entry.iid}: ticket is '${current || '(empty)'}'; not touching it (${check.reason}).`, colors.dim);
+      return;
+    }
   }
   if (!entry.mergeSha || !entry.mergedAt) {
     const mr = await gitlabRequest(config, `/projects/${projectRef}/merge_requests/${entry.iid}`);
@@ -988,6 +1042,9 @@ async function resolveConfig(args, workspace) {
     notionApiVersion: value('NOTION_API_VERSION', DEFAULT_NOTION_API_VERSION),
     statusPropertyName: value('NOTION_STATUS_PROPERTY', 'Status'),
     deployedStatus: value('NOTION_DEPLOYED_STATUS', DEFAULT_DEPLOYED_STATUS),
+    statusOrder: value('NOTION_STATUS_ORDER', value('GITLAB_MERGE_SYNC_STATUS_ORDER'))
+      ? value('NOTION_STATUS_ORDER', value('GITLAB_MERGE_SYNC_STATUS_ORDER')).split('|').map((item) => item.trim()).filter(Boolean)
+      : DEFAULT_STATUS_ORDER,
     deployedComment: value('NOTION_DEPLOYED_COMMENT', DEFAULT_DEPLOYED_COMMENT),
     mentionIds: parseList(value('NOTION_DEPLOYED_MENTION_IDS')),
     deployJobName: value('GITLAB_DEPLOY_JOB_NAME', `deploy-${targetBranch}`),

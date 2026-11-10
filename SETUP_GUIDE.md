@@ -248,6 +248,7 @@ Edit `/path/to/your/repo/.notion.local`.
 | `GITLAB_MR_WATCH_REVIEW_INTERVAL_SECONDS` / `GITLAB_MR_WATCH_DEPLOY_INTERVAL_SECONDS` | Bridge timers for the two passes (default `300` / `900`) |
 | `GITLAB_MR_WATCH_AGENT` | Agent that fixes review threads: `claude` (default) or `cursor` |
 | `GITLAB_DEPLOY_JOB_NAME` | CI job that marks the target branch as deployed (default `deploy-<target>`) |
+| `NOTION_QA_CONFIRM_TEXT` | "How to confirm" text in the QA comment after the deploy (default: reply "Confirmed on acceptance", or reply with what went wrong) |
 | `NOTION_DEPLOYED_STATUS` / `NOTION_DEPLOYED_COMMENT` / `NOTION_DEPLOYED_MENTION_IDS` | Ticket status, comment text, and Notion user ids to tag after the deploy (defaults `Done(Not released)`, `Live on acceptance`, none) |
 | `GITLAB_PORT` / `GITLAB_PORT_TARGETS` / `GITLAB_ACCEPTANCE_REVIEWER_IDS` | Port to `dev` from `done`/`push` (defaults `true` / `acceptance,dev` / `GITLAB_REVIEWER_IDS`) |
 | `NOTION_CLEANUP_STATUS` | Status that removes the ticket worktree (default `Done(Not released)`) |
@@ -411,7 +412,7 @@ The title and description come from the `meetric-mr-create` skill; the toolkit r
 5. Cherry-picks the ticket commits onto `<branch>-dev` (cut from the latest `dev`), pushes it, and opens or reuses the MR into `dev`
 6. Sets the MR creator as Assignee and assigns `GITLAB_REVIEWER_IDS` as reviewers on both MRs
 7. Leaves the Notion ticket `In progress`
-8. Registers both MRs with `notion-auto mr-watch` (with `GITLAB_MR_WATCH=true`)
+8. Registers both MRs with `notion-auto mr-watch` (with `GITLAB_MR_WATCH=true`), with the QA test steps from `--qa-file .notion/qa-instructions.md` (required for a new MR while mr-watch is on)
 
 No MR is opened into `main`. `GITLAB_REVIEWER_IDS` is required. For this team those IDs are Goran and Stefan. If the dev cherry-pick conflicts, resolve it in the printed port worktree, `git cherry-pick --continue`, and re-run `done`.
 
@@ -419,7 +420,7 @@ From then on `mr-watch` (run by the bridge) does the following:
 
 - Every 5 minutes it fixes unresolved review threads on the acceptance MR and ports each fix to the dev MR.
 - It merges each MR once it is approved and the pipeline passed.
-- Every 15 minutes after the acceptance merge it checks the acceptance deploy. Once `deploy-acceptance` succeeded, it comments "Live on acceptance" on the ticket tagging `NOTION_DEPLOYED_MENTION_IDS` and sets `Done(Not released)`, which removes the ticket worktree.
+- Every 15 minutes after the acceptance merge it checks the acceptance deploy. Once `deploy-acceptance` succeeded, it comments on the ticket tagging `NOTION_DEPLOYED_MENTION_IDS` (QA) with "Live on acceptance", the QA test steps, and how to confirm, then sets `Done(Not released)`, which removes the ticket worktree.
 
 `Released` is set by hand after the production release. See `README.md` § MR Watch.
 

@@ -45,6 +45,17 @@ MR title and description rules (mandatory for every MR you open):
 - Write the description to `.notion/mr-description.md` (git-ignored, so the worktree stays clean), then show the user the exact title and description and wait for confirmation before shipping.
 - In this workflow `notion-auto done` replaces the skill's MCP create step and its "never push" rule, because the user asked to ship. Do not add a `Draft:` prefix unless the user asks: these MRs go straight to reviewers.
 
+QA test instructions (mandatory for every ticket you ship):
+- Write test steps for QA (Ognjen) into `.notion/qa-instructions.md` (git-ignored). Once the change is live on `acceptance`, `mr-watch` posts them as a comment on the ticket, tagging him, followed by how to confirm. Do not post that comment yourself.
+- Write for a tester who uses the product, not the code: plain language, no file paths, function names, or internal jargon. If the change has no UI (API, job, migration), say which request or visible effect to check and how to see it.
+- Include, under these headings:
+  - `Where`: acceptance, which app and page, which account type or role, and any data, setting, or feature flag needed first.
+  - `Steps`: numbered, one action per step.
+  - `Expected result`: what he should see. For a bug, also what used to happen, so he can tell the difference.
+  - `Also check`: one to three nearby cases this change could break (another role, empty state, a related screen).
+- Keep it short, about 20 lines at most. Do not add the confirmation part; the comment adds it.
+- Show the QA steps to the user together with the MR title and description, wait for confirmation, then pass `--qa-file .notion/qa-instructions.md` to `notion-auto done`.
+
 Branching rules (mandatory; every ticket ships to both `acceptance` and `dev`):
 - NEVER push directly to `dev`, `acceptance`, or `main`. These are protected branches. All changes go through MRs only.
 - Never commit on `dev`, `acceptance`, or `main`.
@@ -57,7 +68,7 @@ Delivery rules (mandatory once the user asks to commit or ship):
 - Every ticket ships to both `acceptance` and `dev`: one MR from the ticket branch into `acceptance`, plus one port MR from `<branch>-dev` into `dev`. Never open an MR into `main`, and do not create the `-dev` port branch by hand.
 - From the acceptance-based ticket branch, with a clean working tree, run:
 
-  `notion-auto done --mr-title "<title>" --mr-description-file .notion/mr-description.md`
+  `notion-auto done --mr-title "<title>" --mr-description-file .notion/mr-description.md --qa-file .notion/qa-instructions.md`
 
   That command:
   1) checks the branch was cut from `acceptance` (it refuses branches cut from `dev` or `main`)
@@ -66,12 +77,12 @@ Delivery rules (mandatory once the user asks to commit or ship):
   4) cherry-picks the ticket commits onto `<branch>-dev` (cut from the latest `dev`), pushes it, and opens (or reuses) the MR into `dev`
   5) sets the MR creator as Assignee and assigns the reviewers in `GITLAB_REVIEWER_IDS` (Goran and Stefan) on both MRs
   6) leaves the Notion ticket `In progress`
-  7) hands both MRs to `notion-auto mr-watch`
+  7) hands both MRs to `notion-auto mr-watch`, with the QA steps
 - If the dev cherry-pick conflicts, the command stops with the port worktree path. The acceptance MR is already open. Resolve the conflict in that worktree, `git cherry-pick --continue`, then re-run the same `notion-auto done` command from the ticket branch. If you fixed the port by committing your own change, re-run with `--accept-port-as-is true`.
 - After that, `mr-watch` (run by the bridge) owns both MRs:
   - every 5 minutes it sends unresolved review threads on the acceptance MR to an agent in the ticket worktree, pushes the fixes, cherry-picks them onto the `-dev` port MR, replies on each thread, and resolves the fixed ones. Threads on the dev MR need a person.
   - when an MR has no open thread, a reviewer approved after the last automatic fix, and the pipeline passed, it merges that MR
-  - every 15 minutes after the acceptance merge it checks the `acceptance` deploy; once `deploy-acceptance` succeeded it comments "Live on acceptance" on the ticket tagging Ognjen and sets the status to `Done(Not released)`. The dev merge does not change the ticket.
+  - every 15 minutes after the acceptance merge it checks the `acceptance` deploy; once `deploy-acceptance` succeeded it comments "Live on acceptance" on the ticket tagging Ognjen, with your QA steps and how to confirm, and sets the status to `Done(Not released)`. The dev merge does not change the ticket.
   - `Released` is set by hand after the production release.
 - Ticket statuses: `In progress` triggers intake (changing a ticket from any other status to `In progress` picks it up). `Done(Not released)` removes the ticket worktree. Do not set statuses yourself.
 - Do not merge an MR yourself, do not enable GitLab auto-merge, and do not post the deploy comment yourself.

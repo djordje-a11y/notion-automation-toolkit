@@ -12,7 +12,8 @@
  * - ports the commits to every other GITLAB_PORT_TARGETS branch (default: dev) as
  *   `<branch>-dev`, with its own MR and the same reviewers (on by default; --port false skips it)
  * - leaves the Notion status alone unless NOTION_DEPLOYING_STATUS / --set-status is given
- * - registers the MRs with `notion-auto mr-watch` when GITLAB_MR_WATCH=true
+ * - registers the MRs with `notion-auto mr-watch` when GITLAB_MR_WATCH=true, with the QA test
+ *   steps from --qa-file that mr-watch posts to the ticket (tagging QA) after the acceptance deploy
  */
 
 import process from 'process';
@@ -20,7 +21,7 @@ import path from 'path';
 import { spawn } from 'child_process';
 import fs from 'fs/promises';
 import { resolveMrDescriptionArg, resolveTicketContext } from './notion-mr-description.js';
-import { registerPortMrs, registerWatchedMr } from './notion-mr-watch.js';
+import { readQaInstructions, registerPortMrs, registerWatchedMr } from './notion-mr-watch.js';
 import {
   assertPortableSourceBranch,
   detectBaseBranch,
@@ -417,6 +418,7 @@ function printUsage() {
   print('  --mr-title "<title>" (required for a new MR; write it with the meetric-mr-create skill)');
   print('  --mr-description "<text>"');
   print('  --mr-description-file <path> (required for a new MR unless --mr-description; Markdown file)');
+  print('  --qa-file <path> (required for a new MR when GITLAB_MR_WATCH=true; test steps for QA, e.g. .notion/qa-instructions.md)');
   print('  --watch true|false (default GITLAB_MR_WATCH; hand the MR to notion-auto mr-watch)');
   print(`  --auto-merge true|false (default ${DEFAULT_AUTO_MERGE ? 'true' : 'false'})`);
   print('  --push-only true|false');
@@ -484,6 +486,7 @@ async function main(argv = process.argv) {
       getOptionalArg(args, 'mr-description'),
       getOptionalArg(args, 'mr-description-file'),
     ),
+    qaInstructions: await readQaInstructions(getOptionalArg(args, 'qa-file')),
     port: parseBoolean(
       getOptionalArg(
         args,
@@ -705,10 +708,14 @@ async function main(argv = process.argv) {
 
     const title = config.mrTitle;
     const description = config.mrDescription;
-    const missingMrCopy = !title || !description;
+    const missingQa = config.watch && !config.qaInstructions;
+    const missingMrCopy = !title || !description || missingQa;
     const mrCopyHint =
       'A new MR needs the title and description written with the meetric-mr-create skill: ' +
-      'pass --mr-title "<title>" --mr-description-file .notion/mr-description.md.';
+      'pass --mr-title "<title>" --mr-description-file .notion/mr-description.md' +
+      (missingQa
+        ? ', plus the QA test steps that get posted to the ticket after the acceptance deploy: --qa-file .notion/qa-instructions.md.'
+        : '.');
 
     if (config.dryRun) {
       print(
@@ -815,6 +822,7 @@ async function main(argv = process.argv) {
       worktreePath: config.workspace,
       baseBranch,
       portTargets: portTargets.length > 0 ? portTargets : null,
+      qaInstructions: config.qaInstructions,
     });
   }
 

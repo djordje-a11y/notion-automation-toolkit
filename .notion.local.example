@@ -179,6 +179,10 @@ NOTION_AGENT_RULES_FILE=".notion/agent-rules.md"
 # already at/after NOTION_DEPLOYED_STATUS or in a status outside this ladder (Cancelled, Duplicate).
 # NOTION_STATUS_ORDER="Triage|Scope|Backlog|Ready for dev|On hold / Blocked|In progress|Done(Not released)|Released"
 # NOTION_DEPLOYED_COMMENT="Live on acceptance"
+# The deploy comment tags these users (QA: Ognjen for this team) with the test steps the agent
+# passed to done/push via --qa-file (required for a new MR while mr-watch is on), falling back
+# to the MR description's Verification section, then "How to confirm" text:
+# NOTION_QA_CONFIRM_TEXT="If it works as described, reply to this comment with \"Confirmed on acceptance\". ..."
 # Comma-separated Notion user ids to mention (Ognjen for this team).
 # NOTION_DEPLOYED_MENTION_IDS="00000000-0000-0000-0000-000000000000"
 # Optional override; $MR_WATCH_THREADS_FILE / $MR_WATCH_RESULT_FILE are set for the command:

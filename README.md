@@ -17,7 +17,7 @@ The team board uses these Status options: Triage, Scope, Backlog, Ready for dev,
 | Status | Who sets it | What the toolkit does |
 |--------|-------------|-----------------------|
 | `In progress` (`NOTION_TRIGGER_STATUS`) | You, from any other status | Intake: worktree cut from the latest `acceptance`, sprint assigned, handoff written |
-| `Done(Not released)` (`NOTION_DEPLOYED_STATUS`, `NOTION_CLEANUP_STATUS`) | `mr-watch`, after the acceptance deploy | Comment "Live on acceptance"; the ticket worktree is removed |
+| `Done(Not released)` (`NOTION_DEPLOYED_STATUS`, `NOTION_CLEANUP_STATUS`) | `mr-watch`, after the acceptance deploy | Comment tagging QA with test steps and how to confirm; the ticket worktree is removed |
 | `Released` | You, after the production release | Nothing |
 
 `notion-auto done` leaves the ticket `In progress` while the MRs are in review.
@@ -251,7 +251,7 @@ Required env (add to project `.notion.local`):
 Every ticket ships to both `acceptance` and `dev`. Ticket branches are cut from the latest `acceptance` (`NOTION_AGENT_GIT_BASE_BRANCH`, default `acceptance`). Intake fetches `origin/acceptance` and creates the ticket worktree from it. When the fix is committed, run from the ticket branch:
 
 ```bash
-notion-auto done --mr-title "<title>" --mr-description-file .notion/mr-description.md
+notion-auto done --mr-title "<title>" --mr-description-file .notion/mr-description.md --qa-file .notion/qa-instructions.md
 ```
 
 The command:
@@ -262,7 +262,7 @@ The command:
 4. ports the ticket commits to `dev`: cuts `<branch>-dev` from the latest `dev` in a temporary worktree under `../<repo>-ports/`, cherry-picks the commits (`-x`), pushes, and opens (or reuses) the MR into `dev` with the same title and description
 5. sets the MR creator as Assignee and assigns `GITLAB_REVIEWER_IDS` (this team: Goran and Stefan's GitLab user IDs) as reviewers on both MRs
 6. leaves the Notion ticket `In progress` (set `NOTION_DEPLOYING_STATUS` or `--set-status` to change one)
-7. registers both MRs with `notion-auto mr-watch` when `GITLAB_MR_WATCH=true` (`--watch false` skips it)
+7. registers both MRs with `notion-auto mr-watch` when `GITLAB_MR_WATCH=true` (`--watch false` skips it), together with the QA test steps from `--qa-file`. With mr-watch on, a new MR is refused without `--qa-file`.
 
 Re-running `done` is safe: it pushes new commits, reuses both MRs, and cherry-picks only the commits the `-dev` branch does not have yet. If the cherry-pick conflicts, the command stops (the acceptance MR is already open) and prints the port worktree path. Resolve the conflict there, `git cherry-pick --continue`, and re-run `done`. If you fixed the port by committing your own change instead, re-run with `--accept-port-as-is true`. `--port false` skips the dev port. `notion-auto port` runs only the port step.
 
@@ -285,7 +285,7 @@ NOTION_CLEANUP_STATUS="Done(Not released)"
 
 - **Review pass** (every 5 minutes): unresolved review threads go to an unattended agent (`GITLAB_MR_WATCH_AGENT`, default `claude`) in the ticket worktree. The agent edits and commits but never pushes or talks to GitLab. The watcher then pushes, cherry-picks the fix onto the `<branch>-dev` port MR, replies on each thread ("Fixed in <sha>" or the agent's reason for leaving it), and resolves the fixed threads. Threads the agent declines stay open for a person. At most `GITLAB_MR_WATCH_MAX_FIX_ROUNDS` (5) rounds per MR. The dev port MR has no worktree, so threads opened on it need a person; reviewers should comment on the acceptance MR.
 - **Merge**: when no thread is open, a reviewer approved after the last automatic fix, the pipeline passed, and GitLab reports the MR mergeable, the watcher merges it (`GITLAB_MR_WATCH_AUTO_MERGE=false` stops at "ready to merge"). The acceptance and dev MRs are merged independently. Once the dev MR merges, it is no longer watched; it never comments on or changes the ticket.
-- **Deploy pass** (every 15 minutes after the merge): once `GITLAB_DEPLOY_JOB_NAME` (default `deploy-<target>`) succeeded in a target-branch pipeline that contains the merge commit, the watcher comments on the Notion ticket (`NOTION_DEPLOYED_COMMENT`, mentioning `NOTION_DEPLOYED_MENTION_IDS`) and sets `NOTION_DEPLOYED_STATUS`. The deploy job decides, not the pipeline status: a newer merge often cancels the rest of the pipeline after the deploy succeeded. It never moves a ticket backwards: if the ticket is already `Done(Not released)` or `Released`, or in a status outside `NOTION_STATUS_ORDER` (`Cancelled`, `Duplicate`), it posts nothing, leaves the status alone, and stops watching the MR.
+- **Deploy pass** (every 15 minutes after the merge): once `GITLAB_DEPLOY_JOB_NAME` (default `deploy-<target>`) succeeded in a target-branch pipeline that contains the merge commit, the watcher comments on the Notion ticket (`NOTION_DEPLOYED_COMMENT`, mentioning `NOTION_DEPLOYED_MENTION_IDS`) and sets `NOTION_DEPLOYED_STATUS`. The comment tags QA (Ognjen) and has three parts: "Live on acceptance: <MR title>", **How to test on acceptance** (the steps the agent wrote to `.notion/qa-instructions.md` and passed with `--qa-file`; for MRs registered without it, the Verification / How to test section of the MR description), and **How to confirm** (`NOTION_QA_CONFIRM_TEXT`: reply "Confirmed on acceptance", or reply with what went wrong). The deploy job decides, not the pipeline status: a newer merge often cancels the rest of the pipeline after the deploy succeeded. It never moves a ticket backwards: if the ticket is already `Done(Not released)` or `Released`, or in a status outside `NOTION_STATUS_ORDER` (`Cancelled`, `Duplicate`), it posts nothing, leaves the status alone, and stops watching the MR.
 
 ```bash
 GITLAB_MR_WATCH="true"
@@ -295,6 +295,7 @@ GITLAB_MR_WATCH_DEPLOY_INTERVAL_SECONDS="900"
 GITLAB_DEPLOY_JOB_NAME="deploy-acceptance"
 NOTION_DEPLOYED_STATUS="Done(Not released)"
 NOTION_DEPLOYED_COMMENT="Live on acceptance"
+# NOTION_QA_CONFIRM_TEXT="If it works as described, reply ... "
 NOTION_DEPLOYED_MENTION_IDS="<Ognjen's Notion user id>"
 ```
 

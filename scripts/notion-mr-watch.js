@@ -11,7 +11,9 @@
  *   reports the MR mergeable, the MR is merged.
  * - deploy phase (default every 15 min): once a successful target-branch pipeline that contains
  *   the merge commit has run the deploy job, comment on the Notion ticket mentioning
- *   NOTION_DEPLOYED_MENTION_IDS and set the ticket to NOTION_DEPLOYED_STATUS (default
+ *   NOTION_DEPLOYED_MENTION_IDS (QA) with the test steps written at `done` time (--qa-file;
+ *   fallback: the MR description's Verification section) and how to confirm, then set the
+ *   ticket to NOTION_DEPLOYED_STATUS (default
  *   "Done(Not released)"). Port MRs (notifyDeploy: false) are merged the same way but never
  *   comment or change the ticket status; only the acceptance deploy does.
  *
@@ -41,6 +43,12 @@ const DEFAULT_MAX_FIX_ROUNDS = 5;
 const DEFAULT_AGENT_TIMEOUT_MINUTES = 30;
 const DEFAULT_DEPLOYED_STATUS = 'Done(Not released)';
 const DEFAULT_DEPLOYED_COMMENT = 'Live on acceptance';
+const DEFAULT_QA_CONFIRM_TEXT =
+  'If it works as described, reply to this comment with "Confirmed on acceptance". ' +
+  'If it does not, reply with what you did and what you saw (account, steps, screenshot or video) so it can be picked up again.';
+const NOTION_TEXT_CHUNK = 1900;
+// MR description headings that hold test steps, used when no --qa-file was given.
+const QA_HEADING_PATTERN = /^(verification|how to test|testing|test plan|qa|how to verify|manual testing)\b/i;
 const AGENTS = new Set(['cursor', 'claude']);
 const PHASES = new Set(['review', 'deploy', 'all']);
 
@@ -229,6 +237,7 @@ const ENV_KEYS = [
   'NOTION_STATUS_ORDER',
   'GITLAB_MERGE_SYNC_STATUS_ORDER',
   'NOTION_DEPLOYED_COMMENT',
+  'NOTION_QA_CONFIRM_TEXT',
   'NOTION_DEPLOYED_MENTION_IDS',
 ];
 
@@ -877,7 +886,90 @@ async function findDeployPipeline(config, entry, projectRef) {
   return { pipeline: null, inProgress };
 }
 
-async function postDeployedComment(config, entry) {
+// Read by done/push/--add: test steps for QA, written by the agent into a Markdown file.
+export async function readQaInstructions(filePath, baseDir = process.cwd()) {
+  const file = String(filePath || '').trim();
+  if (!file) return '';
+  const resolved = path.resolve(baseDir, file);
+  let text = '';
+  try {
+    text = await fs.readFile(resolved, 'utf8');
+  } catch {
+    fail(`Could not read --qa-file: ${resolved}`);
+  }
+  const trimmed = text.trim();
+  if (!trimmed) fail(`--qa-file is empty: ${resolved}`);
+  return trimmed;
+}
+
+// Notion comments are plain rich text, so drop Markdown syntax that would show up literally.
+export function plainQaText(markdown) {
+  return String(markdown || '')
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) =>
+      line
+        .replace(/^\s{0,3}#{1,6}\s+/, '')
+        .replace(/^(\s*)[-*]\s+\[[ xX]\]\s+/, '$1- ')
+        .replace(/^(\s*)\*\s+/, '$1- ')
+        .replace(/\*\*(.+?)\*\*/g, '$1')
+        .replace(/__(.+?)__/g, '$1')
+        .replace(/`([^`]+)`/g, '$1')
+        .replace(/\[([^\]]+)\]\((https?:[^)]+)\)/g, '$1 ($2)')
+        .trimEnd(),
+    )
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+export function qaFromMrDescription(description) {
+  const lines = String(description || '').replace(/\r\n/g, '\n').split('\n');
+  let level = 0;
+  const picked = [];
+  for (const line of lines) {
+    const heading = line.match(/^\s{0,3}(#{1,6})\s+(.*)$/) || line.match(/^\s*\*\*([^*]+)\*\*:?\s*$/);
+    if (heading) {
+      const isHash = heading[0].trimStart().startsWith('#');
+      const headingLevel = isHash ? heading[1].length : 6;
+      const text = (isHash ? heading[2] : heading[1]).trim();
+      if (level) {
+        if (headingLevel <= level) break;
+      } else if (QA_HEADING_PATTERN.test(text)) {
+        level = headingLevel;
+        continue;
+      }
+    }
+    if (level) picked.push(line);
+  }
+  return picked.join('\n').trim();
+}
+
+function textChunks(content, annotations = null) {
+  const parts = [];
+  for (let i = 0; i < content.length; i += NOTION_TEXT_CHUNK) {
+    parts.push({
+      type: 'text',
+      text: { content: content.slice(i, i + NOTION_TEXT_CHUNK) },
+      ...(annotations ? { annotations } : {}),
+    });
+  }
+  return parts;
+}
+
+async function resolveQaSteps(config, entry, projectRef) {
+  if (entry.qaInstructions) return { text: plainQaText(entry.qaInstructions), source: 'qa-file' };
+  try {
+    const mr = await gitlabRequest(config, `/projects/${projectRef}/merge_requests/${entry.iid}`);
+    const fromMr = qaFromMrDescription(mr?.description);
+    if (fromMr) return { text: plainQaText(fromMr), source: 'mr-description' };
+  } catch {
+    // fall through to the generic pointer
+  }
+  return { text: '', source: 'none' };
+}
+
+export function buildDeployedCommentRichText(config, entry, qaSteps) {
   const richText = [];
   for (const userId of config.mentionIds) {
     richText.push({ type: 'mention', mention: { user: { id: userId } } });
@@ -888,6 +980,26 @@ async function postDeployedComment(config, entry) {
     type: 'text',
     text: { content: entry.title || `MR !${entry.iid}`, link: entry.url ? { url: entry.url } : null },
   });
+  richText.push({ type: 'text', text: { content: '\n\n' } });
+  richText.push(...textChunks(`How to test on ${entry.targetBranch || 'acceptance'}`, { bold: true }));
+  richText.push({ type: 'text', text: { content: '\n' } });
+  richText.push(
+    ...textChunks(
+      qaSteps ||
+        'No test steps were recorded for this change. Use the problem described in this ticket: repeat it on acceptance and check that it no longer happens.',
+    ),
+  );
+  richText.push({ type: 'text', text: { content: '\n\n' } });
+  richText.push(...textChunks('How to confirm', { bold: true }));
+  richText.push({ type: 'text', text: { content: '\n' } });
+  richText.push(...textChunks(config.qaConfirmText || DEFAULT_QA_CONFIRM_TEXT));
+  return richText.slice(0, 100);
+}
+
+async function postDeployedComment(config, entry, projectRef) {
+  const qa = await resolveQaSteps(config, entry, projectRef);
+  entry.qaSource = qa.source;
+  const richText = buildDeployedCommentRichText(config, entry, qa.text);
   await notionRequest(config, '/comments', {
     method: 'POST',
     body: { parent: { page_id: entry.pageId }, rich_text: richText },
@@ -995,7 +1107,7 @@ async function deployPass(config, entry, projectRef) {
     return;
   }
   if (!entry.deployCommentAt) {
-    await postDeployedComment(config, entry);
+    await postDeployedComment(config, entry, projectRef);
     entry.deployCommentAt = new Date().toISOString();
   }
   const changed = await setNotionStatus(config, entry.pageId, config.deployedStatus);
@@ -1046,6 +1158,7 @@ async function resolveConfig(args, workspace) {
       ? value('NOTION_STATUS_ORDER', value('GITLAB_MERGE_SYNC_STATUS_ORDER')).split('|').map((item) => item.trim()).filter(Boolean)
       : DEFAULT_STATUS_ORDER,
     deployedComment: value('NOTION_DEPLOYED_COMMENT', DEFAULT_DEPLOYED_COMMENT),
+    qaConfirmText: value('NOTION_QA_CONFIRM_TEXT', DEFAULT_QA_CONFIRM_TEXT),
     mentionIds: parseList(value('NOTION_DEPLOYED_MENTION_IDS')),
     deployJobName: value('GITLAB_DEPLOY_JOB_NAME', `deploy-${targetBranch}`),
     reviewerIds: parseList(value('GITLAB_REVIEWER_IDS')).map(Number).filter((id) => Number.isSafeInteger(id) && id > 0),
@@ -1069,7 +1182,7 @@ function printUsage() {
   print('');
   print('Usage:');
   print('  notion-auto mr-watch [--phase review|deploy|all] [--mr-iid <id>]');
-  print('  notion-auto mr-watch --add --mr-iid <id> [--page-id <notion-page-id>] [--worktree <path>]');
+  print('  notion-auto mr-watch --add --mr-iid <id> [--page-id <notion-page-id>] [--worktree <path>] [--qa-file <path>]');
   print('  notion-auto mr-watch --list');
   print('');
   print('One pass over the watched MRs. The bridge runs it on GITLAB_MR_WATCH intervals;');
@@ -1106,6 +1219,7 @@ async function addWatch(config, args) {
     targetBranch: mr.target_branch,
     pageId: getOptionalArg(args, 'page-id') || String(ticket?.pageId || ''),
     worktreePath,
+    qaInstructions: await readQaInstructions(getOptionalArg(args, 'qa-file'), process.cwd()),
   });
   print(`Watching MR !${iid} (${branch} -> ${mr.target_branch})`, colors.green);
   print(`  ticket: ${entry.pageId || '(none)'}  worktree: ${entry.worktreePath || '(none)'}`, colors.dim);

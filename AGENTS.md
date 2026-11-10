@@ -219,7 +219,7 @@ Every ticket ships to both `acceptance` and `dev`. The ticket branch is cut from
 Then after implementation, from the acceptance-based ticket worktree:
 
 ```bash
-notion-auto done --mr-title "<title>" --mr-description-file .notion/mr-description.md
+notion-auto done --mr-title "<title>" --mr-description-file .notion/mr-description.md --qa-file .notion/qa-instructions.md
 ```
 
 It checks the branch was cut from `acceptance` and the token belongs to `GITLAB_MR_AUTHOR_ID`. Then it pushes the branch and opens the MR into `acceptance`. It cherry-picks the commits onto `<branch>-dev` (cut from the latest `dev`) and opens the MR into `dev`. On both MRs it sets the MR creator as Assignee and assigns `GITLAB_REVIEWER_IDS` as reviewers. It leaves the ticket `In progress`, and (with `GITLAB_MR_WATCH=true`) hands both MRs to `notion-auto mr-watch`. On a cherry-pick conflict it stops with the port worktree path: resolve there, `git cherry-pick --continue`, and re-run `done`.
@@ -230,7 +230,7 @@ Configure the reviewers (numeric GitLab user IDs for Goran and Stefan):
 GITLAB_REVIEWER_IDS="12345,67890"
 ```
 
-Agents must write the MR title and description by following the `meetric-mr-create` skill, show them to the user, then pass them with `--mr-title "<title>" --mr-description-file .notion/mr-description.md`. The toolkit no longer generates MR text: without both, `done` and `push` refuse to open a new MR.
+Agents must write the MR title and description by following the `meetric-mr-create` skill, plus QA test steps for Ognjen in `.notion/qa-instructions.md` (rules in `scripts/notion-ticket-agent-rules.md`). They show all three to the user, then pass them with `--mr-title "<title>" --mr-description-file .notion/mr-description.md --qa-file .notion/qa-instructions.md`. The toolkit no longer generates MR text: without the title and description (and, with `GITLAB_MR_WATCH=true`, the QA file), `done` and `push` refuse to open a new MR.
 
 `notion-auto push --message "Implement ticket changes"` is the shortcut that also commits: it commits all current changes, pushes, creates or reuses the MR, ports to `dev` like `done`, sets the creator as Assignee, assigns the reviewers, needs the same `--mr-title` / `--mr-description-file` flags, and registers the MRs with `mr-watch`.
 
@@ -248,7 +248,7 @@ NOTION_DEPLOYED_MENTION_IDS="<Ognjen's Notion user id>"
 The bridge then runs `notion-auto mr-watch` on two timers:
 
 - Every 5 minutes (`GITLAB_MR_WATCH_REVIEW_INTERVAL_SECONDS`): unresolved review threads on the acceptance MR go to the agent in the ticket worktree. The watcher pushes its commits, cherry-picks them onto the `-dev` port MR, replies on each thread, and resolves the fixed ones; threads the agent declines (and threads on the dev MR) stay open for a person. When an MR has no open thread, a reviewer approved after the last automatic fix, and the pipeline passed, it merges that MR. The acceptance and dev MRs merge independently.
-- Every 15 minutes (`GITLAB_MR_WATCH_DEPLOY_INTERVAL_SECONDS`) after the acceptance merge: once `GITLAB_DEPLOY_JOB_NAME` succeeded in an `acceptance` pipeline that contains the merge commit, it comments "Live on acceptance" on the ticket mentioning `NOTION_DEPLOYED_MENTION_IDS` and sets the status to `Done(Not released)`, which also removes the ticket worktree. The dev merge never changes the ticket. `Released` is set by hand after the production release.
+- Every 15 minutes (`GITLAB_MR_WATCH_DEPLOY_INTERVAL_SECONDS`) after the acceptance merge: once `GITLAB_DEPLOY_JOB_NAME` succeeded in an `acceptance` pipeline that contains the merge commit, it comments on the ticket mentioning `NOTION_DEPLOYED_MENTION_IDS` (QA): "Live on acceptance", the QA test steps, and how to confirm (reply "Confirmed on acceptance" or describe what failed). It then sets the status to `Done(Not released)`, which also removes the ticket worktree. The dev merge never changes the ticket. `Released` is set by hand after the production release.
 
 Without the bridge, run it from cron: `*/5 * * * * notion-auto mr-watch --workspace /path/to/target-repo`. Inspect with `notion-auto mr-watch --list`; register an MR by hand with `notion-auto mr-watch --add --mr-iid <id>`. Agent logs go to `.notion/mr-watch/<iid>.agent.log`.
 

@@ -281,16 +281,17 @@ NOTION_CLEANUP_STATUS="Done(Not released)"
 
 ## MR Watch: fix review threads, merge, report the deploy
 
-`notion-auto mr-watch` follows every MR that `done` or `push` registered until it is live:
+`notion-auto mr-watch` follows every MR of ours into acceptance (and its dev port) until it is live. Reviewers comment on it; every 15 minutes the watcher checks it again, fixes their threads, and merges it once it is approved and green:
 
-- **Review pass** (every 5 minutes): unresolved review threads go to an unattended agent (`GITLAB_MR_WATCH_AGENT`, default `claude`) in the ticket worktree. The agent edits and commits but never pushes or talks to GitLab. The watcher then pushes, cherry-picks the fix onto the `<branch>-dev` port MR, replies on each thread ("Fixed in <sha>" or the agent's reason for leaving it), and resolves the fixed threads. Threads the agent declines stay open for a person. At most `GITLAB_MR_WATCH_MAX_FIX_ROUNDS` (5) rounds per MR. The dev port MR has no worktree, so threads opened on it need a person; reviewers should comment on the acceptance MR.
+- **Which MRs**: the ones `done` or `push` registered, plus, at the start of every review pass, every other open MR you authored (`GITLAB_MR_AUTHOR_ID`, else the token's user) into `GITLAB_TARGET_BRANCH` or a port target (`dev`). That covers MRs opened by hand or with the meetric-mr-create skill. Drafts are skipped until they are marked ready. The ticket comes from the local intake files or, failing that, the Notion link in the MR description. A found MR into `dev` is treated like a port MR (merged, never touches the ticket). An existing `<branch>-dev` MR is kept in step with the review fixes; no new dev MR is opened. `GITLAB_MR_WATCH_DISCOVER=false` turns discovery off.
+- **Review pass** (every 15 minutes): unresolved review threads go to an unattended agent (`GITLAB_MR_WATCH_AGENT`, default `claude`) in the ticket worktree. The agent edits and commits but never pushes or talks to GitLab. The watcher then pushes, cherry-picks the fix onto the `<branch>-dev` port MR, replies on each thread ("Fixed in <sha>" or the agent's reason for leaving it), and resolves the fixed threads. Threads the agent declines stay open for a person. An MR with no local worktree for its branch (opened elsewhere, or the worktree was removed) can still merge, but its threads need a person; the watcher looks for the worktree again on every pass. At most `GITLAB_MR_WATCH_MAX_FIX_ROUNDS` (5) rounds per MR. The dev port MR has no worktree, so threads opened on it need a person; reviewers should comment on the acceptance MR.
 - **Merge**: when no thread is open, a reviewer approved after the last automatic fix, the pipeline passed, and GitLab reports the MR mergeable, the watcher merges it (`GITLAB_MR_WATCH_AUTO_MERGE=false` stops at "ready to merge"). The acceptance and dev MRs are merged independently. Once the dev MR merges, it is no longer watched; it never comments on or changes the ticket.
 - **Deploy pass** (every 15 minutes after the merge): once `GITLAB_DEPLOY_JOB_NAME` (default `deploy-<target>`) succeeded in a target-branch pipeline that contains the merge commit, the watcher comments on the Notion ticket (`NOTION_DEPLOYED_COMMENT`, mentioning `NOTION_DEPLOYED_MENTION_IDS`) and sets `NOTION_DEPLOYED_STATUS`. The comment tags QA (Ognjen) and has three parts: "Live on acceptance: <MR title>", **How to test on acceptance** (the steps the agent wrote to `.notion/qa-instructions.md` and passed with `--qa-file`; for MRs registered without it, the Verification / How to test section of the MR description), and **How to confirm** (`NOTION_QA_CONFIRM_TEXT`: reply "Confirmed on acceptance", or reply with what went wrong). The deploy job decides, not the pipeline status: a newer merge often cancels the rest of the pipeline after the deploy succeeded. It never moves a ticket backwards: if the ticket is already `Done(Not released)` or `Released`, or in a status outside `NOTION_STATUS_ORDER` (`Cancelled`, `Duplicate`), it posts nothing, leaves the status alone, and stops watching the MR.
 
 ```bash
 GITLAB_MR_WATCH="true"
 GITLAB_MR_WATCH_AGENT="claude"
-GITLAB_MR_WATCH_REVIEW_INTERVAL_SECONDS="300"
+GITLAB_MR_WATCH_REVIEW_INTERVAL_SECONDS="900"
 GITLAB_MR_WATCH_DEPLOY_INTERVAL_SECONDS="900"
 GITLAB_DEPLOY_JOB_NAME="deploy-acceptance"
 NOTION_DEPLOYED_STATUS="Done(Not released)"
@@ -302,7 +303,7 @@ NOTION_DEPLOYED_MENTION_IDS="<Ognjen's Notion user id>"
 The bridge (`notion-auto start`) runs the passes; output shows up prefixed with `[mr-watch]`. Without the bridge, use cron:
 
 ```bash
-*/5 * * * * cd /path/to/repo && notion-auto mr-watch --phase review
+*/15 * * * * cd /path/to/repo && notion-auto mr-watch --phase review
 */15 * * * * cd /path/to/repo && notion-auto mr-watch --phase deploy
 ```
 

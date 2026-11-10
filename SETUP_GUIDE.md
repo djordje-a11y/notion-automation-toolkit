@@ -245,7 +245,8 @@ Edit `/path/to/your/repo/.notion.local`.
 | `GITLAB_AUTO_MERGE` | `notion-auto done` default: `false`. Leave it off. |
 | `NOTION_DEPLOYING_STATUS` | Ticket status after the MRs open (default empty: the ticket stays `In progress`) |
 | `GITLAB_MR_WATCH` | `notion-auto mr-watch` fixes review threads, merges when approved, and reports the deploy (default `false`) |
-| `GITLAB_MR_WATCH_REVIEW_INTERVAL_SECONDS` / `GITLAB_MR_WATCH_DEPLOY_INTERVAL_SECONDS` | Bridge timers for the two passes (default `300` / `900`) |
+| `GITLAB_MR_WATCH_REVIEW_INTERVAL_SECONDS` / `GITLAB_MR_WATCH_DEPLOY_INTERVAL_SECONDS` | Bridge timers for the two passes (default `900` / `900`, every 15 minutes) |
+| `GITLAB_MR_WATCH_DISCOVER` | `true` (default): each review pass also watches your own open MRs into acceptance/dev that `done`/`push` did not register |
 | `GITLAB_MR_WATCH_AGENT` | Agent that fixes review threads: `claude` (default) or `cursor` |
 | `GITLAB_DEPLOY_JOB_NAME` | CI job that marks the target branch as deployed (default `deploy-<target>`) |
 | `NOTION_QA_CONFIRM_TEXT` | "How to confirm" text in the QA comment after the deploy (default: reply "Confirmed on acceptance", or reply with what went wrong) |
@@ -418,7 +419,7 @@ No MR is opened into `main`. `GITLAB_REVIEWER_IDS` is required. For this team th
 
 From then on `mr-watch` (run by the bridge) does the following:
 
-- Every 5 minutes it fixes unresolved review threads on the acceptance MR and ports each fix to the dev MR.
+- Every 15 minutes it fixes unresolved review threads on the acceptance MR and ports each fix to the dev MR. The same pass picks up your own MRs opened by hand into acceptance or dev.
 - It merges each MR once it is approved and the pipeline passed.
 - Every 15 minutes after the acceptance merge it checks the acceptance deploy. Once `deploy-acceptance` succeeded, it comments on the ticket tagging `NOTION_DEPLOYED_MENTION_IDS` (QA) with "Live on acceptance", the QA test steps, and how to confirm, then sets `Done(Not released)`, which removes the ticket worktree.
 

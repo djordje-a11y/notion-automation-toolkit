@@ -2,8 +2,11 @@
 /**
  * notion mr-watch
  *
- * Follows ticket MRs opened by `notion-auto done` / `notion-auto push` until they are live:
- * - review phase (bridge runs it every GITLAB_MR_WATCH_REVIEW_INTERVAL_SECONDS, default 5 min):
+ * Follows our own MRs until they are live. MRs opened by `notion-auto done` / `notion-auto push`
+ * are registered at creation; with GITLAB_MR_WATCH_DISCOVER (default true) every review pass
+ * also picks up the author's other open, non-draft MRs into GITLAB_TARGET_BRANCH and the port
+ * targets (GITLAB_PORT_TARGETS, default dev), so an MR opened by hand is followed the same way.
+ * - review phase (bridge runs it every GITLAB_MR_WATCH_REVIEW_INTERVAL_SECONDS, default 15 min):
  *   unresolved review threads go to an unattended agent in the ticket worktree; the watcher
  *   pushes its commits, replies on each thread, and resolves the fixed ones. When the MR has
  *   port MRs (`<branch>-dev` opened by `notion-auto done`), the fixes are cherry-picked onto
@@ -230,6 +233,9 @@ const ENV_KEYS = [
   'GITLAB_MR_WATCH_AUTO_MERGE',
   'GITLAB_DEPLOY_JOB_NAME',
   'GITLAB_REVIEWER_IDS',
+  'GITLAB_MR_WATCH_DISCOVER',
+  'GITLAB_MR_AUTHOR_ID',
+  'GITLAB_PORT_TARGETS',
   'NOTION_AGENT_GIT_REMOTE',
   'NOTION_API_TOKEN',
   'NOTION_API_URL',
@@ -544,7 +550,23 @@ function latestApprovalAt(discussions, meId) {
   return latest;
 }
 
+async function pathExists(target) {
+  if (!String(target || '').trim()) return false;
+  try {
+    await fs.access(target);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function prepareWorktree(entry, config) {
+  // The recorded worktree may be missing (MR found on GitLab) or removed since; a worktree on the
+  // MR branch made later (e.g. `notion-auto tickets --checkout`) is picked up here.
+  if (entry.notifyDeploy !== false && entry.branch && !(await pathExists(entry.worktreePath))) {
+    const found = await findWorktreeForBranch(config.rootWorkspace, entry.branch);
+    if (found) entry.worktreePath = found;
+  }
   const worktree = String(entry.worktreePath || '').trim();
   if (!worktree) return { ok: false, reason: 'no worktree recorded for this MR' };
   try {
@@ -1182,6 +1204,9 @@ async function resolveConfig(args, workspace) {
     agentTimeoutMinutes: parseInteger(value('GITLAB_MR_WATCH_AGENT_TIMEOUT_MINUTES'), DEFAULT_AGENT_TIMEOUT_MINUTES),
     resolveFixed: parseBoolean(value('GITLAB_MR_WATCH_RESOLVE_FIXED'), true),
     autoMerge: parseBoolean(value('GITLAB_MR_WATCH_AUTO_MERGE'), true),
+    discover: parseBoolean(value('GITLAB_MR_WATCH_DISCOVER'), true),
+    mrAuthorId: Number(value('GITLAB_MR_AUTHOR_ID')) || 0,
+    portTargets: parseList(value('GITLAB_PORT_TARGETS', 'acceptance,dev')).filter((branch) => branch !== targetBranch),
     dryRun: parseBoolean(getOptionalArg(args, 'dry-run', 'false'), false),
   };
 }
@@ -1196,7 +1221,9 @@ function printUsage() {
   print('  notion-auto mr-watch --list');
   print('');
   print('One pass over the watched MRs. The bridge runs it on GITLAB_MR_WATCH intervals;');
-  print('without the bridge, run it from cron, e.g. */5 * * * * notion-auto mr-watch --workspace <repo>.');
+  print('without the bridge, run it from cron, e.g. */15 * * * * notion-auto mr-watch --workspace <repo>.');
+  print('Each review pass also starts watching your own open MRs into GITLAB_TARGET_BRANCH and the');
+  print('port targets that nothing registered yet (GITLAB_MR_WATCH_DISCOVER=false turns that off).');
   print('');
   print('Options:');
   print('  --workspace <path>');
@@ -1233,6 +1260,93 @@ async function addWatch(config, args) {
   });
   print(`Watching MR !${iid} (${branch} -> ${mr.target_branch})`, colors.green);
   print(`  ticket: ${entry.pageId || '(none)'}  worktree: ${entry.worktreePath || '(none)'}`, colors.dim);
+}
+
+// Registers our own open MRs that nothing registered yet (opened by hand or by the
+// meetric-mr-create skill instead of `notion-auto done`), so review threads get fixed and the
+// MR gets merged the same way. MRs into GITLAB_TARGET_BRANCH report the deploy; MRs into a
+// port target (dev) are followed like `<branch>-dev` port MRs and never touch the ticket.
+async function discoverOwnMrs(config, authorId) {
+  if (!authorId) return [];
+  const state = await readWatchState(config.rootWorkspace);
+  const targets = [config.targetBranch, ...config.portTargets];
+  const found = [];
+  for (const target of targets) {
+    const mrs = await gitlabRequestAll(
+      config,
+      `/projects/${config.projectRef}/merge_requests?state=opened&author_id=${authorId}&target_branch=${encodeURIComponent(target)}`,
+    );
+    for (const mr of Array.isArray(mrs) ? mrs : []) found.push(mr);
+  }
+  const openSources = new Map(found.map((mr) => [`${mr.source_branch}\u0000${mr.target_branch}`, mr]));
+  const added = [];
+  for (const mr of found) {
+    const iid = String(mr.iid || '');
+    if (!iid || state.mrs[iid]) continue;
+    if (mr.draft || mr.work_in_progress) continue;
+    const branch = String(mr.source_branch || '');
+    const isMain = mr.target_branch === config.targetBranch;
+    const worktreePath = isMain ? await findWorktreeForBranch(config.rootWorkspace, branch) : '';
+    // A port branch (`fix/foo-dev`, or `fix/foo-acceptance` from the older dev-first flow)
+    // belongs to the ticket of `fix/foo`.
+    const portSuffix = new RegExp(`-(${targets.map(escapeRegExp).join('|')})$`);
+    let ticket = null;
+    for (const candidate of [...new Set([branch, branch.replace(portSuffix, '')])]) {
+      ticket = await resolveTicketContext({
+        workspace: config.rootWorkspace,
+        rootWorkspace: config.rootWorkspace,
+        branch: candidate,
+        worktreePath: worktreePath || path.join(config.rootWorkspace, '.notion', 'no-worktree'),
+      }).catch(() => null);
+      if (ticket?.pageId) break;
+    }
+    const pageId = String(ticket?.pageId || '') || notionPageIdFromText(mr.description);
+    const entry = {
+      iid,
+      url: mr.web_url,
+      title: mr.title,
+      branch,
+      targetBranch: mr.target_branch,
+      pageId,
+      worktreePath,
+      discovered: true,
+    };
+    if (isMain) {
+      // Keep an existing `<branch>-dev` MR in step with review fixes; never open a new one here.
+      const ports = config.portTargets.filter((target) => openSources.has(`${branch}-${target}\u0000${target}`));
+      if (ports.length) {
+        entry.portTargets = ports;
+        entry.baseBranch = config.targetBranch;
+      }
+    } else {
+      entry.notifyDeploy = false;
+    }
+    const detail = `ticket: ${entry.pageId || '(none)'}, worktree: ${
+      worktreePath || (isMain ? '(none: threads need a person)' : '(port: threads need a person)')
+    }${entry.portTargets ? `, keeps ${entry.portTargets.join(', ')} port in step` : ''}`;
+    if (config.dryRun) {
+      print(`[dry-run] would watch MR !${iid} (${branch} -> ${mr.target_branch}), found on GitLab; ${detail}`, colors.yellow);
+      continue;
+    }
+    await registerWatchedMr(config.rootWorkspace, entry);
+    added.push(entry);
+    print(`Watching MR !${iid} (${branch} -> ${mr.target_branch}), found on GitLab; ${detail}`, colors.green);
+  }
+  return added;
+}
+
+// The ticket link an MR description carries (meetric-mr-create links it), as a page id.
+export function notionPageIdFromText(text) {
+  const links = String(text || '').match(/https?:\/\/[^\s)\]>]*notion\.(?:so|site|com)\/[^\s)\]>]*/gi) || [];
+  for (const link of links) {
+    const id = link.split(/[?#]/)[0].match(/([0-9a-f]{32})$/i) || link.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+    if (id) return id[1].replace(/-/g, '').toLowerCase();
+  }
+  return '';
+}
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 async function findWorktreeForBranch(rootWorkspace, branch) {
@@ -1283,6 +1397,13 @@ async function main(argv = process.argv) {
     const me = await gitlabRequest(config, '/user');
     const meId = Number(me?.id || 0);
     const onlyIid = getOptionalArg(args, 'mr-iid');
+    if (config.discover && !onlyIid && phase !== 'deploy') {
+      try {
+        await discoverOwnMrs(config, config.mrAuthorId || meId);
+      } catch (error) {
+        print(`Could not list open MRs on GitLab: ${error?.message || error}`, colors.yellow);
+      }
+    }
     const state = await readWatchState(config.rootWorkspace);
     const entries = Object.values(state.mrs).filter((entry) => !onlyIid || String(entry.iid) === onlyIid);
     for (const entry of entries) {

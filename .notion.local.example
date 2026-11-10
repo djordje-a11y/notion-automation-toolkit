@@ -155,7 +155,7 @@ NOTION_AGENT_RULES_FILE=".notion/agent-rules.md"
 # Reviewers on the port MRs; defaults to GITLAB_REVIEWER_IDS.
 # GITLAB_ACCEPTANCE_REVIEWER_IDS="12345,67890"
 #
-# MR watch (run by the bridge; or from cron: */5 * * * * notion-auto mr-watch --workspace <repo>).
+# MR watch (run by the bridge; or from cron: */15 * * * * notion-auto mr-watch --workspace <repo>).
 # done/push register the acceptance MR and the dev port MR. Every review interval: unresolved review
 # threads on the acceptance MR go to an agent in the ticket worktree, the fixes are pushed and
 # cherry-picked onto the dev port MR, each thread gets a reply, fixed threads are resolved. When an
@@ -163,8 +163,11 @@ NOTION_AGENT_RULES_FILE=".notion/agent-rules.md"
 # Every deploy interval after the acceptance merge: once GITLAB_DEPLOY_JOB_NAME succeeded in a
 # pipeline that contains the merge, the ticket gets a comment mentioning NOTION_DEPLOYED_MENTION_IDS
 # and moves to NOTION_DEPLOYED_STATUS. The dev MR merge does not touch the ticket.
+# Each review pass also starts watching your own open, non-draft MRs into GITLAB_TARGET_BRANCH and
+# the port targets that done/push did not register (opened by hand); "false" turns that off.
+# GITLAB_MR_WATCH_DISCOVER="true"
 # GITLAB_MR_WATCH="false"
-# GITLAB_MR_WATCH_REVIEW_INTERVAL_SECONDS="300"
+# GITLAB_MR_WATCH_REVIEW_INTERVAL_SECONDS="900"
 # GITLAB_MR_WATCH_DEPLOY_INTERVAL_SECONDS="900"
 # Agent that fixes review threads: "claude" (default) or "cursor".
 # GITLAB_MR_WATCH_AGENT="claude"

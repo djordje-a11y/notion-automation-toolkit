@@ -80,9 +80,10 @@ Delivery rules (mandatory once the user asks to commit or ship):
   7) hands both MRs to `notion-auto mr-watch`, with the QA steps
 - If the dev cherry-pick conflicts, the command stops with the port worktree path. The acceptance MR is already open. Resolve the conflict in that worktree, `git cherry-pick --continue`, then re-run the same `notion-auto done` command from the ticket branch. If you fixed the port by committing your own change, re-run with `--accept-port-as-is true`.
 - After that, `mr-watch` (run by the bridge) owns both MRs:
-  - every 5 minutes it sends unresolved review threads on the acceptance MR to an agent in the ticket worktree, pushes the fixes, cherry-picks them onto the `-dev` port MR, replies on each thread, and resolves the fixed ones. Threads on the dev MR need a person.
+  - every 15 minutes it sends unresolved review threads on the acceptance MR to an agent in the ticket worktree, pushes the fixes, cherry-picks them onto the `-dev` port MR, replies on each thread, and resolves the fixed ones. Threads on the dev MR need a person.
   - when an MR has no open thread, a reviewer approved after the last automatic fix, and the pipeline passed, it merges that MR
   - every 15 minutes after the acceptance merge it checks the `acceptance` deploy; once `deploy-acceptance` succeeded it comments "Live on acceptance" on the ticket tagging Ognjen, with your QA steps and how to confirm, and sets the status to `Done(Not released)`. The dev merge does not change the ticket.
+  - an MR you opened another way (by hand, or with the meetric-mr-create skill) into `acceptance` or `dev` is picked up on the next pass the same way, as long as it is not a draft and links the Notion ticket in its description.
   - `Released` is set by hand after the production release.
 - Ticket statuses: `In progress` triggers intake (changing a ticket from any other status to `In progress` picks it up). `Done(Not released)` removes the ticket worktree. Do not set statuses yourself.
 - Do not merge an MR yourself, do not enable GitLab auto-merge, and do not post the deploy comment yourself.

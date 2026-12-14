@@ -11,8 +11,10 @@
 import process from 'process';
 import path from 'path';
 import fs from 'fs/promises';
+import fsSync from 'fs';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
+import { buildConfig as buildLaunchConfig, forgetTicket, hasQueuedAgents } from './notion-launch-agent.js';
 
 const TOOLKIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -58,6 +60,7 @@ const DEFAULT_PAGE_SIZE = 100;
 const DEFAULT_DEDUPE_SECONDS = 120;
 const DEFAULT_SINGLE_TICKET_MODE = true;
 const DEFAULT_STATE_FILE = '.notion/bridge-state.json';
+const BRIDGE_LOG_MAX_BYTES = 5 * 1024 * 1024;
 const DEFAULT_INITIAL_LOOKBACK_SECONDS = 0;
 const DEFAULT_AGENT_OUTPUT_DIR = '.notion/intake';
 const DEFAULT_CLEANUP_ON_STATUS = true;
@@ -123,13 +126,46 @@ let lastMrWatchDeployAtMs = 0;
 let mrWatchChild = null;
 let lastSlackReviewAtMs = 0;
 let slackReviewChild = null;
+let agentLaunchChild = null;
 let gitlabSyncConfigWarningPrinted = false;
 let gitlabReviewConfigWarningPrinted = false;
 let stopping = false;
+// Tickets that moved into a trigger status but whose dispatch was refused
+// (single-ticket mode busy). pageId -> the statuses seen before that edit, so a
+// retry still counts as a transition. Persisted in the state file.
+const pendingTriggerPages = new Map();
+let bridgeLogFile = '';
+let bridgeLogWrites = 0;
+
+const ANSI_PATTERN = /\x1b\[[0-9;]*m/g;
+
+function rotateBridgeLogIfLarge() {
+  try {
+    if (fsSync.statSync(bridgeLogFile).size > BRIDGE_LOG_MAX_BYTES) {
+      fsSync.renameSync(bridgeLogFile, `${bridgeLogFile}.1`);
+    }
+  } catch {
+    // Missing log file: nothing to rotate.
+  }
+}
+
+function appendBridgeLog(message) {
+  if (!bridgeLogFile) return;
+  try {
+    if (bridgeLogWrites % 500 === 0) rotateBridgeLogIfLarge();
+    bridgeLogWrites += 1;
+    const lines = String(message).replace(ANSI_PATTERN, '').split('\n');
+    const stamp = new Date().toISOString();
+    fsSync.appendFileSync(bridgeLogFile, lines.map((line) => `${stamp} ${line}\n`).join(''));
+  } catch {
+    // Logging must never stop polling.
+  }
+}
 
 function print(message, color = '') {
   // eslint-disable-next-line no-console
   console.log(`${color}${message}${colors.reset}`);
+  appendBridgeLog(message);
 }
 
 function fail(message) {
@@ -381,10 +417,10 @@ function maskSecret(value) {
   return `${raw.slice(0, 4)}...${raw.slice(-4)}`;
 }
 
-function buildRuntimeConfig(args, envValues) {
+function buildRuntimeConfig(args, envValues, { cleanupOnly = false } = {}) {
   const rootWorkspace = process.cwd();
   const token = String(process.env.NOTION_API_TOKEN || envValues.NOTION_API_TOKEN || '').trim();
-  if (!token) {
+  if (!token && !cleanupOnly) {
     fail(
       'NOTION_API_TOKEN is required. Set it in shell or in an ignored local env file ' +
         '(.notion.local, .env.local, scripts/.notion.local, or --env-file).',
@@ -396,7 +432,7 @@ function buildRuntimeConfig(args, envValues) {
       envValues.NOTION_DATABASE_ID ||
       getOptionalArg(args, 'database-id'),
   ).trim();
-  if (!databaseId) {
+  if (!databaseId && !cleanupOnly) {
     fail('NOTION_DATABASE_ID is required.');
   }
   const dataSourceId = String(
@@ -924,6 +960,27 @@ function findMatchingStatusTrigger(config, statuses) {
   );
 }
 
+// Decide whether a poll saw a ticket move into a trigger status. A ticket whose
+// dispatch was refused earlier is compared against the statuses it had before
+// that edit (pendingPrevious), so the retry still counts as a transition.
+export function detectTriggerTransition(
+  config,
+  { hadPreviousStatus, previousStatuses, currentStatuses, pendingPrevious = null },
+) {
+  const baselineKnown = Boolean(pendingPrevious) || Boolean(hadPreviousStatus);
+  const before = pendingPrevious || previousStatuses || {};
+  const previousTrigger = baselineKnown ? findMatchingStatusTrigger(config, before) : null;
+  const enteredTrigger =
+    baselineKnown && !previousTrigger ? findMatchingStatusTrigger(config, currentStatuses) : null;
+  return { previousStatuses: before, previousTrigger, enteredTrigger };
+}
+
+// A ticket that entered the trigger status but has no assignee yet keeps waiting
+// (re-checked every poll) instead of losing its transition to the filter.
+export function shouldWaitForAssignee(filterResult, enteredTrigger) {
+  return Boolean(enteredTrigger) && Boolean(filterResult?.awaitingAssignee);
+}
+
 function formatTicketStatuses(statuses) {
   return Object.entries(statuses || {})
     .map(([propertyName, value]) => `${propertyName}='${value || ''}'`)
@@ -958,6 +1015,9 @@ function evaluateFilters({ config, page }) {
       return {
         matched: false,
         reason: `Assignee mismatch. Page assignees=[${assigneeIds.join(', ')}], expected any of [${Array.from(config.assigneeIds).join(', ')}].`,
+        // Nobody is assigned yet: the person who moved it will usually assign themselves
+        // next, so the move into the trigger status must still count once they do.
+        awaitingAssignee: assigneeIds.length === 0,
       };
     }
   }
@@ -1641,6 +1701,32 @@ function runMrWatchPassIfDue(config) {
   });
 }
 
+// Ticket agents wait in a queue while NOTION_AGENT_LAUNCH_MAX_PARALLEL of them are working.
+function startQueuedAgentsIfAny(config) {
+  if (config.dryRun || agentLaunchChild || !hasQueuedAgents(config.rootWorkspace)) return;
+  const script = path.resolve(TOOLKIT_ROOT, 'scripts/notion-launch-agent.js');
+  const child = spawn('node', [script, '--workspace', config.rootWorkspace, '--drain'], {
+    cwd: config.rootWorkspace,
+    env: process.env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  agentLaunchChild = child;
+  const relay = (chunk) => {
+    for (const line of String(chunk || '').split(/\r?\n/)) {
+      if (line.trim()) print(`[launch] ${line}`);
+    }
+  };
+  child.stdout.on('data', relay);
+  child.stderr.on('data', relay);
+  child.on('exit', () => {
+    agentLaunchChild = null;
+  });
+  child.on('error', (error) => {
+    agentLaunchChild = null;
+    print(`[launch] could not start: ${error?.message || error}`, colors.yellow);
+  });
+}
+
 // Runs `notion-slack-review.js` without awaiting it, like mr-watch: a review agent can take
 // many minutes. Output is relayed into the bridge log.
 function runSlackReviewPassIfDue(config) {
@@ -1724,6 +1810,8 @@ async function cleanupTicketWorktreeTracking(config, pageId, statusText, pageTit
       removedWorktree = true;
     } else {
       try {
+        // Throws when the ticket agent is still running, so its worktree stays in place.
+        await forgetTicket(buildLaunchConfig(config.rootWorkspace), id);
         const result = await runCommandCapture(
           'git',
           ['worktree', 'remove', '--force', worktreePath],
@@ -2069,8 +2157,10 @@ function executeOnMatchCommand(config, context) {
     const child = spawn('bash', ['-lc', command], {
       cwd: process.cwd(),
       env,
-      stdio: 'inherit',
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
+    relayChildOutput(child.stdout, '');
+    relayChildOutput(child.stderr, colors.red);
 
     child.on('exit', (code, signal) => {
       if (signal) {
@@ -2079,6 +2169,12 @@ function executeOnMatchCommand(config, context) {
         print('Command finished successfully.', colors.green);
       } else {
         print(`Command failed with exit code: ${code}`, colors.red);
+      }
+      if (signal || code !== 0) {
+        print(
+          `Intake for page ${context.page.id} did not finish. Move the ticket out of and back into the trigger status, or run: notion-auto intake --workspace "${process.cwd()}" --page-id ${context.page.id} --dispatch`,
+          colors.yellow,
+        );
       }
       resolve();
     });
@@ -2090,9 +2186,67 @@ function executeOnMatchCommand(config, context) {
   });
 }
 
+function relayChildOutput(stream, color) {
+  if (!stream) return;
+  let buffered = '';
+  stream.on('data', (chunk) => {
+    buffered += String(chunk || '');
+    const lines = buffered.split('\n');
+    buffered = lines.pop();
+    for (const line of lines) {
+      if (line.trim()) print(line.trimEnd(), color);
+    }
+  });
+  stream.on('end', () => {
+    if (buffered.trim()) print(buffered.trimEnd(), color);
+  });
+}
+
 async function writeStateFile(stateFilePath, payload) {
   await fs.mkdir(path.dirname(stateFilePath), { recursive: true });
-  await fs.writeFile(stateFilePath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+  const withPending = {
+    ...payload,
+    pendingTriggerPages: Object.fromEntries(pendingTriggerPages),
+  };
+  await fs.writeFile(stateFilePath, `${JSON.stringify(withPending, null, 2)}\n`, 'utf8');
+}
+
+// A refused dispatch must survive a bridge restart: the new baseline would
+// otherwise record the ticket as already in the trigger status.
+async function restorePendingTriggerPages(stateFilePath) {
+  try {
+    const previous = JSON.parse(await fs.readFile(stateFilePath, 'utf8'));
+    const entries = Object.entries(previous?.pendingTriggerPages || {});
+    for (const [pageId, statuses] of entries) {
+      if (pageId) pendingTriggerPages.set(pageId, statuses || {});
+    }
+    if (entries.length > 0) {
+      print(`Restored ${entries.length} ticket(s) waiting for intake from the previous run.`, colors.yellow);
+    }
+  } catch {
+    // No previous state file.
+  }
+}
+
+async function fetchPendingTriggerPages(config, alreadyFetched) {
+  const pages = [];
+  for (const pageId of Array.from(pendingTriggerPages.keys())) {
+    if (alreadyFetched.has(pageId)) continue;
+    try {
+      pages.push(
+        await notionRequest(config, `/pages/${encodeURIComponent(pageId)}`, { method: 'GET' }),
+      );
+    } catch (error) {
+      const message = String(error?.message || error);
+      if (/object_not_found|could not find|404|archived/i.test(message)) {
+        pendingTriggerPages.delete(pageId);
+        print(`Dropped waiting ticket ${pageId}: ${message.slice(0, 200)}`, colors.yellow);
+      } else {
+        print(`Could not re-check waiting ticket ${pageId}: ${message.slice(0, 200)}`, colors.yellow);
+      }
+    }
+  }
+  return pages;
 }
 
 function sleep(ms) {
@@ -2148,6 +2302,8 @@ function printUsage() {
   print('  --handoff-alias-map-file .notion/handoff-alias-map.json');
   print('  --active-handoffs-file .notion/active-handoffs.md');
   print('  --worktree-auto-remove-on-cleanup true|false');
+  print('  --cleanup-page-id <id>   one-shot: clean up after this ticket (intake files, handoff alias,');
+  print('                           worktree if clean and pushed) and exit; needs no Notion token');
   print('  --gitlab-status-sync-on-merge true|false');
   print('  --gitlab-sync-interval-seconds 30');
   print('  --gitlab-review-on-assign true|false');
@@ -2161,6 +2317,7 @@ async function runPollingLoop(config) {
   const startedAt = new Date().toISOString();
   let cursorIso = startedAt;
   let ticketStatuses = {};
+  await restorePendingTriggerPages(config.stateFile);
   await writeStateFile(config.stateFile, {
     startedAt,
     pid: process.pid,
@@ -2211,6 +2368,10 @@ async function runPollingLoop(config) {
     try {
       const pages = await queryDatabaseSince(config, cursorIso);
       polledCount = pages.length;
+      if (pendingTriggerPages.size > 0) {
+        const fetchedIds = new Set(pages.map((page) => String(page?.id || '').trim()));
+        pages.push(...(await fetchPendingTriggerPages(config, fetchedIds)));
+      }
 
       for (const page of pages) {
         const pageId = String(page?.id || '').trim();
@@ -2220,18 +2381,23 @@ async function runPollingLoop(config) {
         const pageTitle = resolvePageTitle(page);
         const currentStatuses = resolveTriggerStatuses(page, config);
         const hadPreviousStatus = Object.prototype.hasOwnProperty.call(ticketStatuses, pageId);
-        const previousStatuses = hadPreviousStatus ? ticketStatuses[pageId] || {} : {};
         // Any trigger property can start intake, but a ticket already in a trigger
         // status on one property must not dispatch again when another one follows.
-        const previousTrigger = hadPreviousStatus
-          ? findMatchingStatusTrigger(config, previousStatuses)
-          : null;
-        const enteredTrigger =
-          hadPreviousStatus && !previousTrigger
-            ? findMatchingStatusTrigger(config, currentStatuses)
-            : null;
+        const pendingPrevious = pendingTriggerPages.get(pageId) || null;
+        const { previousStatuses, previousTrigger, enteredTrigger } = detectTriggerTransition(
+          config,
+          {
+            hadPreviousStatus,
+            previousStatuses: hadPreviousStatus ? ticketStatuses[pageId] || {} : {},
+            currentStatuses,
+            pendingPrevious,
+          },
+        );
         const enteredTriggerStatus = Boolean(enteredTrigger);
         if (pageId) ticketStatuses[pageId] = currentStatuses;
+        // Only a refused dispatch below keeps the ticket waiting; every other
+        // outcome (dispatched, left the trigger status, filtered out) settles it.
+        if (pageId) pendingTriggerPages.delete(pageId);
 
         if (config.cleanupOnStatus && config.cleanupStatus) {
           const isCleanupStatus = normalize(statusText) === normalize(config.cleanupStatus);
@@ -2291,7 +2457,16 @@ async function runPollingLoop(config) {
         const filterResult = evaluateFilters({ config, page });
         if (!filterResult.matched) {
           ignoredCount += 1;
-          if (pageId) {
+          if (pageId && shouldWaitForAssignee(filterResult, enteredTrigger)) {
+            // Keep the pre-move statuses so assigning the ticket later still dispatches it.
+            pendingTriggerPages.set(pageId, previousStatuses);
+            if (!pendingPrevious) {
+              print(
+                `Waiting for an assignee on page ${pageId} (${pageTitle}): it moved into ${formatTicketStatuses(currentStatuses)} with nobody assigned. Intake runs once you assign yourself.`,
+                colors.yellow,
+              );
+            }
+          } else if (pageId) {
             print(`Ignored page ${pageId}: ${filterResult.reason}`, colors.dim);
           }
           continue;
@@ -2340,7 +2515,16 @@ async function runPollingLoop(config) {
         });
         if (!queueResult.queued) {
           ignoredCount += 1;
-          print(`Ignored page ${pageId} (${matchedPageTitle}): ${queueResult.reason}`, colors.yellow);
+          // Keep the ticket waiting and forget the dedupe key so a later poll
+          // dispatches it once the running intake finishes.
+          dedupeMap.delete(dedupeKey);
+          pendingTriggerPages.set(pageId, previousStatuses);
+          if (!pendingPrevious) {
+            print(
+              `Waiting to dispatch page ${pageId} (${matchedPageTitle}): ${queueResult.reason} Will retry every poll.`,
+              colors.yellow,
+            );
+          }
           continue;
         }
 
@@ -2358,6 +2542,7 @@ async function runPollingLoop(config) {
 
       runMrWatchPassIfDue(config);
       runSlackReviewPassIfDue(config);
+      startQueuedAgentsIfAny(config);
 
       const reviewSyncResult = await syncAssignedMergeRequestReviews(config);
       if (reviewSyncResult.attempted && reviewSyncResult.written > 0) {
@@ -2445,6 +2630,16 @@ async function runPollingLoop(config) {
   });
 }
 
+// NOTION_BRIDGE_LOG_FILE overrides the path; "off"/"false"/"none" disables it.
+function resolveBridgeLogFile(config, envValues) {
+  const raw = String(
+    process.env.NOTION_BRIDGE_LOG_FILE || envValues.NOTION_BRIDGE_LOG_FILE || '',
+  ).trim();
+  if (['off', 'false', 'none', '0'].includes(normalize(raw))) return '';
+  if (!raw) return path.join(path.dirname(config.stateFile), 'bridge.log');
+  return path.isAbsolute(raw) ? raw : path.resolve(process.cwd(), raw);
+}
+
 async function main(argv = process.argv) {
   const args = parseArgs(argv);
   if (args.help || args.h || args._[0] === 'help') {
@@ -2453,7 +2648,17 @@ async function main(argv = process.argv) {
   }
 
   const loadedEnv = await loadNotionEnvValues(args);
+  const cleanupPageId = String(getOptionalArg(args, 'cleanup-page-id') || '').trim();
+  if (cleanupPageId) {
+    await runCleanupForPage(buildRuntimeConfig(args, loadedEnv.values, { cleanupOnly: true }), cleanupPageId);
+    return 0;
+  }
   const config = buildRuntimeConfig(args, loadedEnv.values);
+  bridgeLogFile = resolveBridgeLogFile(config, loadedEnv.values);
+  if (bridgeLogFile) {
+    await fs.mkdir(path.dirname(bridgeLogFile), { recursive: true });
+    appendBridgeLog(`--- bridge started (pid ${process.pid}) ---`);
+  }
   config.gitlabProjectRef = await resolveGitlabProjectRef(config);
   if (!config.gitlabApiUrl) {
     config.gitlabApiUrl = 'https://gitlab.com/api/v4';
@@ -2557,6 +2762,7 @@ async function main(argv = process.argv) {
     print('review-on-assign: disabled', colors.dim);
   }
   print(`state file: ${config.stateFile}`, colors.dim);
+  print(`log file: ${bridgeLogFile || 'disabled'}`, colors.dim);
   print(`mode: ${config.dryRun ? 'DRY-RUN' : 'APPLY'}`, config.dryRun ? colors.yellow : colors.green);
 
   process.on('SIGINT', () => {
@@ -2573,7 +2779,35 @@ async function main(argv = process.argv) {
   return 0;
 }
 
-main().catch((error) => {
-  print(`Error: ${error?.message || String(error)}`, colors.red);
-  process.exit(1);
-});
+// The same ids with and without dashes: intake records the id Notion returned (dashed), an MR
+// found on GitLab carries the compact id from its ticket link.
+export function pageIdVariants(pageId) {
+  const compact = String(pageId || '').trim().replace(/-/g, '').toLowerCase();
+  if (!/^[0-9a-f]{32}$/.test(compact)) return [String(pageId || '').trim()].filter(Boolean);
+  const dashed = `${compact.slice(0, 8)}-${compact.slice(8, 12)}-${compact.slice(12, 16)}-${compact.slice(16, 20)}-${compact.slice(20)}`;
+  return [dashed, compact];
+}
+
+// One-shot cleanup (`--cleanup-page-id`), the work the polling loop does when a ticket reaches
+// NOTION_CLEANUP_STATUS. Needs no Notion access, so mr-watch runs it after it sets that status.
+async function runCleanupForPage(config, pageId) {
+  for (const id of pageIdVariants(pageId)) {
+    const files = await cleanupTicketIntakeArtifacts(config, id);
+    if (files.removedFiles > 0) print(`Removed ${files.removedFiles} intake file(s) for ${id}.`);
+    const worktree = await cleanupTicketWorktreeTracking(config, id, config.cleanupStatus, '');
+    if (worktree.removedWorktree) print(`Removed the ticket worktree for ${id}.`);
+    if (worktree.removeError) print(`Ticket worktree kept for ${id}: ${worktree.removeError}`);
+    const alias = await cleanupTicketRootHandoffAlias(config, id);
+    if (alias.removedAliasFile) print(`Removed the root handoff alias for ${id}.`);
+    if (alias.removeError) print(`Handoff alias cleanup warning for ${id}: ${alias.removeError}`);
+  }
+}
+
+const isDirectRun =
+  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isDirectRun) {
+  main().catch((error) => {
+    print(`Error: ${error?.message || String(error)}`, colors.red);
+    process.exit(1);
+  });
+}

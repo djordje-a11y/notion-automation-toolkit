@@ -50,7 +50,7 @@ const SKIP_DIFF_NAME_RE = /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|
 const DEFAULT_REVIEW_RULES = [
   'GitLab MR review rules (human-in-the-loop):',
   '- This file is read-once input for a review chat. Do not edit the review `.md`.',
-  '- After this review handoff is consumed (read + context built), delete the root alias: `notion-review-<iid>.md` and `notion-review.md` if it points at the same MR. Leave `.notion/reviews/` archives alone.',
+  '- After this review handoff is consumed (read + context built), move the root alias out of the repo root: run `notion-auto consume notion-review-<iid>.md` on its own (it takes `notion-review.md` along when it is the same MR). Do not use `rm` or `git clean`. Leave `.notion/reviews/` archives alone.',
   '- Follow the `meetric-code-review` skill (`~/.claude/skills` or `~/.cursor/skills`). Where these rules and the skill disagree, the skill wins.',
   '- Do NOT post to GitLab until the user confirms the exact action.',
   '- Only comment when there is a real issue or a clearly better approach.',
@@ -597,7 +597,7 @@ function buildReviewHandoff({
         '2) Use the MR URL above as the skill\'s input. The description, comments, and diff below are a starting point only.',
         '3) Answer the user\'s questions about the review.',
         '4) Do not post, reply, resolve, or approve until the user confirms the exact action.',
-        '5) After this handoff is consumed (read + context built), delete root aliases `notion-review-<iid>.md` and `notion-review.md` if it points at this MR. Leave `.notion/reviews/` archives alone. Remaining root `notion-review-*.md` files mean unconsumed reviews.',
+        `5) After this handoff is consumed (read + context built), run \`notion-auto consume "${path.join(workspace, aliasPath)}"\` on its own. It moves this file (and notion-review.md when it is the same MR) to the system trash, where it can be restored. Do not use rm or git clean. If it fails, say so in one line and continue. Remaining root \`notion-review-*.md\` files mean unconsumed reviews.`,
       ];
 
   const reReviewSection = reReview

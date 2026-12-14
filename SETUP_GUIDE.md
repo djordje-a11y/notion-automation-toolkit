@@ -286,6 +286,8 @@ NOTION_AGENT_MODEL="composer-2.5"
 # NOTION_MCP_HANDOFF_MODEL="auto"
 ```
 
+To start a background Claude Code session per ticket instead of cursor-agent, set `NOTION_AGENT_COMMAND='notion-auto launch'` (see README, "Ticket agents"). `NOTION_AGENT_MODEL` does not apply to it; use `NOTION_AGENT_LAUNCH_MODEL`.
+
 Intake injects `--model` into `NOTION_AGENT_COMMAND` unless the command already includes `--model` or `NOTION_AGENT_MODEL=inherit`.
 
 For in-chat auxiliary work (Notion MCP reads, GitLab status checks), copy `scripts/notion-ticket-agent-rules.md` to `.notion/agent-rules.md`. Those rules ask the agent to delegate repetitive Notion/GitLab fetches to a cheap subagent while keeping your premium model for code changes. That guidance is not enforced by scripts.
@@ -382,7 +384,7 @@ Then:
    - `.notion/handoffs/<branch-flat>.agent-handoff.md`
    - `notion-handoff.md` (stable alias)
 4. In Cursor chat attach: `@notion-handoff.md` (or `@notion-handoff-<slug>.md`)
-5. After the agent reads it and builds context, the root alias is deleted. Remaining root `notion-handoff-*.md` / `notion-review-*.md` files = unconsumed work.
+5. After the agent reads it and builds context, it runs `notion-auto consume <file>`, which moves the root alias to the system trash. Remaining root `notion-handoff-*.md` / `notion-review-*.md` files = unconsumed work.
 
 ### Manual intake test (recommended during setup)
 
@@ -421,7 +423,7 @@ From then on `mr-watch` (run by the bridge) does the following:
 
 - Every 15 minutes it fixes unresolved review threads on the acceptance MR and ports each fix to the dev MR. The same pass picks up your own MRs opened by hand into acceptance or dev.
 - It merges each MR once it is approved and the pipeline passed.
-- Every 15 minutes after the acceptance merge it checks the acceptance deploy. Once `deploy-acceptance` succeeded, it comments on the ticket tagging `NOTION_DEPLOYED_MENTION_IDS` (QA) with "Live on acceptance", the QA test steps, and how to confirm, then sets `Done(Not released)`, which removes the ticket worktree.
+- Every 15 minutes after the acceptance merge it checks the acceptance deploy. Once `GITLAB_DEPLOY_JOB_NAME` (`nonprod-acceptance-deploy`) succeeded, it comments on the ticket tagging `NOTION_DEPLOYED_MENTION_IDS` (QA) with "Live on acceptance", the QA test steps, and how to confirm, then sets `Done(Not released)`, which removes the ticket worktree.
 
 `Released` is set by hand after the production release. See `README.md` § MR Watch.
 
@@ -511,9 +513,10 @@ The launcher waits for the polling bridge to finish its first-run status snapsho
 3. For sub-tasks: confirm the parent’s `Sub-item` relation lists them; cascade only updates empty Sprint values.
 2. **Assignee filter** — ticket assignee UUID must be in `NOTION_ASSIGNEE_IDS`.
 3. **Property names** — `NOTION_STATUS_PROPERTY` and `NOTION_ASSIGNEE_PROPERTY` must match database column names exactly.
-4. **Bridge running?** — `notion-auto start` must stay alive; check `.notion/runtime.json` and bridge logs.
+4. **Bridge running?** — `notion-auto start` must stay alive; check `.notion/runtime.json` and `.notion/bridge.log` (every bridge and intake line, timestamped; `NOTION_BRIDGE_LOG_FILE` moves it, `off` disables it).
 5. **Dedupe** — same ticket won't retrigger within `NOTION_DEDUPE_SECONDS` (default 120s). Change status away and back, or wait.
-6. **Single-ticket mode** — with `NOTION_SINGLE_TICKET_MODE=true`, only one ticket processes at a time.
+6. **Single-ticket mode** — with `NOTION_SINGLE_TICKET_MODE=true`, only one ticket processes at a time. A ticket that arrives while another intake runs is logged as `Waiting to dispatch` and picked up on a later poll, also after a bridge restart.
+7. **Intake failed** — the log shows `Command failed` and the manual `notion-auto intake ... --page-id <id>` command to re-run.
 
 ### Notion API errors
 

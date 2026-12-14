@@ -26,11 +26,11 @@
 import process from 'process';
 import path from 'path';
 import { spawn } from 'child_process';
-import { constants as fsConstants } from 'fs';
 import fs from 'fs/promises';
 import { fileURLToPath } from 'url';
 import { resolveTicketContext } from './notion-mr-description.js';
 import { runPort } from './notion-port.js';
+import { resolveClaudeBinary } from './notion-mcp.js';
 
 export const MR_WATCH_STATE_FILE = '.notion/mr-watch.json';
 const MR_WATCH_LOCK_FILE = '.notion/mr-watch.lock';
@@ -40,6 +40,8 @@ const DEFAULT_TARGET_BRANCH = 'acceptance';
 const DEFAULT_GITLAB_API_URL = 'https://gitlab.com/api/v4';
 const DEFAULT_NOTION_API_URL = 'https://api.notion.com/v1';
 const DEFAULT_NOTION_API_VERSION = '2022-06-28';
+const DEFAULT_SLACK_API_URL = 'https://slack.com/api';
+const DEFAULT_MERGE_REQUEST_TEXT = 'is approved, can you please merge it?';
 const DEFAULT_LOCAL_ENV_FILES = ['.notion.local', '.env.local', 'scripts/.notion.local'];
 const DEFAULT_AGENT = 'claude';
 const DEFAULT_MAX_FIX_ROUNDS = 5;
@@ -50,8 +52,13 @@ const DEFAULT_QA_CONFIRM_TEXT =
   'If it works as described, reply to this comment with "Confirmed on acceptance". ' +
   'If it does not, reply with what you did and what you saw (account, steps, screenshot or video) so it can be picked up again.';
 const NOTION_TEXT_CHUNK = 1900;
-// MR description headings that hold test steps, used when no --qa-file was given.
-const QA_HEADING_PATTERN = /^(verification|how to test|testing|test plan|qa|how to verify|manual testing)\b/i;
+// MR description headings that hold test steps, used when no QA file was found. Headings written
+// for a tester win over Verification/Testing, which in our MR format hold developer evidence and
+// come first; those are used only when the description has no tester section.
+const QA_STEPS_HEADING_PATTERN = /^(how to test|test plan|qa|how to verify|manual testing)\b/i;
+const QA_FALLBACK_HEADING_PATTERN = /^(verification|testing)\b/i;
+// QA steps written at ship time, read from the ticket worktree for MRs registered without --qa-file.
+const WORKTREE_QA_FILE = '.notion/qa-instructions.md';
 const AGENTS = new Set(['cursor', 'claude']);
 const PHASES = new Set(['review', 'deploy', 'all']);
 
@@ -234,6 +241,9 @@ const ENV_KEYS = [
   'GITLAB_DEPLOY_JOB_NAME',
   'GITLAB_REVIEWER_IDS',
   'GITLAB_MR_WATCH_DISCOVER',
+  'NOTION_COMMENT_VIA',
+  'NOTION_MCP_COMMENT_TOOL',
+  'NOTION_COMMENT_TIMEOUT_MINUTES',
   'GITLAB_MR_AUTHOR_ID',
   'GITLAB_PORT_TARGETS',
   'NOTION_AGENT_GIT_REMOTE',
@@ -247,6 +257,11 @@ const ENV_KEYS = [
   'NOTION_DEPLOYED_COMMENT',
   'NOTION_QA_CONFIRM_TEXT',
   'NOTION_DEPLOYED_MENTION_IDS',
+  'SLACK_TOKEN',
+  'SLACK_API_URL',
+  'SLACK_REVIEW_CHANNEL_ID',
+  'SLACK_MERGE_REQUEST_USER_ID',
+  'SLACK_MERGE_REQUEST_TEXT',
 ];
 
 async function loadLocalEnv(args, workspace, rootWorkspace) {
@@ -432,6 +447,21 @@ export async function registerPortMrs(rootWorkspace, ports, { pageId = '', title
   return entries;
 }
 
+// What a pass changed on an entry (compared with its copy from the start of the pass), applied to
+// the entry as saved now. A registration made while the pass ran (`--add`, `done`) keeps its
+// fields: a pass never writes back fields it did not change.
+export function mergeEntryChanges(before, after, saved) {
+  const merged = { ...(saved || before || {}) };
+  for (const key of new Set([...Object.keys(before || {}), ...Object.keys(after || {})])) {
+    const was = JSON.stringify(before?.[key]);
+    const now = JSON.stringify(after?.[key]);
+    if (was === now) continue;
+    if (after && Object.prototype.hasOwnProperty.call(after, key)) merged[key] = after[key];
+    else delete merged[key];
+  }
+  return merged;
+}
+
 function isProcessAlive(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
@@ -454,54 +484,6 @@ async function acquireLock(rootWorkspace) {
       const holder = Number.parseInt(await fs.readFile(lockPath, 'utf8').catch(() => ''), 10);
       if (isProcessAlive(holder)) return '';
       await fs.unlink(lockPath).catch(() => {});
-    }
-  }
-  return '';
-}
-
-async function isExecutableFile(filePath) {
-  try {
-    await fs.access(filePath, fsConstants.X_OK);
-    return (await fs.stat(filePath)).isFile();
-  } catch {
-    return false;
-  }
-}
-
-function compareVersionsDesc(a, b) {
-  const pa = a.split('.').map(Number);
-  const pb = b.split('.').map(Number);
-  for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
-    const diff = (pb[i] || 0) - (pa[i] || 0);
-    if (diff !== 0) return diff;
-  }
-  return 0;
-}
-
-async function resolveClaudeBinary(configured) {
-  if (configured) return (await isExecutableFile(configured)) ? configured : '';
-  for (const dir of String(process.env.PATH || '').split(path.delimiter).filter(Boolean)) {
-    const candidate = path.join(dir, 'claude');
-    if (await isExecutableFile(candidate)) return candidate;
-  }
-  const home = process.env.HOME || '';
-  for (const candidate of [path.join(home, '.local/bin/claude'), path.join(home, '.claude/local/claude')]) {
-    if (await isExecutableFile(candidate)) return candidate;
-  }
-  for (const extRoot of ['.cursor/extensions', '.vscode/extensions']) {
-    let names = [];
-    try {
-      names = await fs.readdir(path.join(home, extRoot));
-    } catch {
-      continue;
-    }
-    const versions = names
-      .map((name) => ({ name, version: name.match(/^anthropic\.claude-code-(\d+(?:\.\d+)*)/)?.[1] }))
-      .filter((entry) => entry.version)
-      .sort((a, b) => compareVersionsDesc(a.version, b.version));
-    for (const entry of versions) {
-      const candidate = path.join(home, extRoot, entry.name, 'resources/native-binary/claude');
-      if (await isExecutableFile(candidate)) return candidate;
     }
   }
   return '';
@@ -870,6 +852,7 @@ async function reviewPass(config, entry, projectRef, meId) {
   }
   if (!config.autoMerge) {
     print(`MR !${entry.iid}: ready to merge (GITLAB_MR_WATCH_AUTO_MERGE=false).`, colors.green);
+    await askForMerge(config, entry, mr);
     return;
   }
   if (config.dryRun) {
@@ -887,6 +870,134 @@ async function reviewPass(config, entry, projectRef, meId) {
   );
 }
 
+async function slackRequest(config, method, params = {}, { post = false } = {}) {
+  const url = `${config.slackApiUrl}/${method}`;
+  const init = post
+    ? {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${config.slackToken}`, 'Content-Type': 'application/json; charset=utf-8' },
+        body: JSON.stringify(params),
+      }
+    : { headers: { Authorization: `Bearer ${config.slackToken}` } };
+  const query = new URLSearchParams();
+  if (!post) {
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== '' && value != null) query.set(key, String(value));
+    }
+  }
+  const response = await fetch(post ? url : `${url}?${query}`, init);
+  if (response.status === 429) {
+    fail(`Slack rate-limited ${method}; retry after ${response.headers.get('retry-after') || '?'}s.`);
+  }
+  let payload = null;
+  try {
+    payload = await response.json();
+  } catch {
+    payload = null;
+  }
+  if (!response.ok || !payload?.ok) {
+    const needed = payload?.needed ? ` (token needs the ${payload.needed} scope)` : '';
+    fail(`Slack ${method} failed: ${payload?.error || `HTTP ${response.status}`}${needed}`);
+  }
+  return payload;
+}
+
+function slackMessageText(message) {
+  return [
+    message?.text || '',
+    JSON.stringify(message?.attachments || []),
+    JSON.stringify(message?.blocks || []),
+  ].join('\n');
+}
+
+// True when the message links this MR: its web URL not followed by another digit, so !39 never
+// matches !391. Slack escapes "/" as "\/" inside the JSON of blocks and attachments.
+export function messageLinksMr(message, webUrl) {
+  if (!webUrl) return false;
+  const raw = slackMessageText(message).replace(/\\\//g, '/');
+  const escaped = webUrl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`${escaped}(?!\\d)`).test(raw);
+}
+
+// The notifier's top-level message for this MR in SLACK_REVIEW_CHANNEL_ID; the newest one wins
+// when the MR was announced more than once.
+async function findMrNotifierMessage(config, mr) {
+  const created = Date.parse(mr.created_at || '') || Date.now() - 30 * 86_400_000;
+  const oldest = ((created - 60_000) / 1000).toFixed(6);
+  let cursor = '';
+  let found = null;
+  for (let page = 0; page < 10; page += 1) {
+    const payload = await slackRequest(config, 'conversations.history', {
+      channel: config.slackChannelId,
+      oldest,
+      limit: 200,
+      cursor,
+    });
+    for (const message of payload.messages || []) {
+      if (message.thread_ts && message.thread_ts !== message.ts) continue;
+      if (!messageLinksMr(message, mr.web_url)) continue;
+      if (!found || Number(message.ts) > Number(found.ts)) found = message;
+    }
+    cursor = String(payload.response_metadata?.next_cursor || '');
+    if (!cursor) break;
+  }
+  return found;
+}
+
+export function buildMergeRequestText(config, entry) {
+  return `<@${config.mergeRequestUserId}> MR !${entry.iid} ${config.mergeRequestText}`;
+}
+
+// Approved, green, mergeable, and merging is off: ask the person who merges
+// (SLACK_MERGE_REQUEST_USER_ID) once per head commit, in the notifier's thread for the MR.
+async function askForMerge(config, entry, mr) {
+  if (!config.mergeRequestUserId) return;
+  if (entry.mergeRequestedSha && entry.mergeRequestedSha === mr.sha) return;
+  if (!config.slackToken || !config.slackChannelId) {
+    print(`MR !${entry.iid}: SLACK_TOKEN and SLACK_REVIEW_CHANNEL_ID are needed to ask for the merge on Slack.`, colors.yellow);
+    return;
+  }
+  try {
+    const parent = await findMrNotifierMessage(config, mr);
+    if (!parent) {
+      print(`MR !${entry.iid}: no notifier message for it in ${config.slackChannelId}; merge request not posted, retrying next pass.`, colors.yellow);
+      return;
+    }
+    // No record yet (first ask, or a lost state file): skip when the thread already tags them.
+    // After a new push the record holds the old commit, so the re-approved MR is asked for again.
+    const replies = entry.mergeRequestedSha
+      ? { messages: [] }
+      : await slackRequest(config, 'conversations.replies', { channel: config.slackChannelId, ts: parent.ts, limit: 200 });
+    const already = (replies.messages || []).some(
+      (message) =>
+        message.ts !== parent.ts &&
+        String(message.text || '').includes(`<@${config.mergeRequestUserId}>`) &&
+        /\bapproved\b/i.test(String(message.text || '')),
+    );
+    if (already) {
+      entry.mergeRequestedSha = mr.sha;
+      print(`MR !${entry.iid}: merge already asked for in its Slack thread.`, colors.dim);
+      return;
+    }
+    const text = buildMergeRequestText(config, entry);
+    if (config.dryRun) {
+      print(`[dry-run] MR !${entry.iid}: would reply in thread ${parent.ts}: ${text}`, colors.yellow);
+      return;
+    }
+    await slackRequest(
+      config,
+      'chat.postMessage',
+      { channel: config.slackChannelId, thread_ts: parent.ts, text, unfurl_links: false },
+      { post: true },
+    );
+    entry.mergeRequestedSha = mr.sha;
+    entry.mergeRequestedAt = new Date().toISOString();
+    print(`MR !${entry.iid}: asked for the merge in its Slack thread.`, colors.green);
+  } catch (error) {
+    print(`MR !${entry.iid}: could not ask for the merge on Slack: ${error?.message || error}; retrying next pass.`, colors.yellow);
+  }
+}
+
 async function findDeployPipeline(config, entry, projectRef) {
   const pipelines = await gitlabRequest(
     config,
@@ -896,12 +1007,14 @@ async function findDeployPipeline(config, entry, projectRef) {
   );
   const activeStatuses = ['created', 'waiting_for_resource', 'preparing', 'pending', 'running'];
   let inProgress = false;
+  let finishedWithoutJob = 0;
   for (const pipeline of Array.isArray(pipelines) ? pipelines : []) {
     // A newer merge often cancels the rest of a pipeline after its deploy job already
     // succeeded, so the deploy job decides, not the pipeline status.
     if (config.deployJobName) {
       const jobs = await gitlabRequestAll(config, `/projects/${projectRef}/pipelines/${pipeline.id}/jobs`);
       const deployJob = jobs.find((job) => job.name === config.deployJobName);
+      if (!deployJob && !activeStatuses.includes(pipeline.status)) finishedWithoutJob += 1;
       if (activeStatuses.includes(deployJob?.status)) inProgress = true;
       if (deployJob?.status !== 'success') continue;
     } else {
@@ -915,7 +1028,8 @@ async function findDeployPipeline(config, entry, projectRef) {
     if (String(base?.id || '') !== entry.mergeSha) continue;
     return { pipeline, inProgress };
   }
-  return { pipeline: null, inProgress };
+  const checked = Array.isArray(pipelines) ? pipelines.length : 0;
+  return { pipeline: null, inProgress, missingJob: checked > 0 && finishedWithoutJob === checked };
 }
 
 // Read by done/push/--add: test steps for QA, written by the agent into a Markdown file.
@@ -955,8 +1069,7 @@ export function plainQaText(markdown) {
     .trim();
 }
 
-export function qaFromMrDescription(description) {
-  const lines = String(description || '').replace(/\r\n/g, '\n').split('\n');
+function sectionUnderHeading(lines, pattern) {
   let level = 0;
   const picked = [];
   for (const line of lines) {
@@ -967,7 +1080,7 @@ export function qaFromMrDescription(description) {
       const text = (isHash ? heading[2] : heading[1]).trim();
       if (level) {
         if (headingLevel <= level) break;
-      } else if (QA_HEADING_PATTERN.test(text)) {
+      } else if (pattern.test(text)) {
         level = headingLevel;
         continue;
       }
@@ -975,6 +1088,24 @@ export function qaFromMrDescription(description) {
     if (level) picked.push(line);
   }
   return picked.join('\n').trim();
+}
+
+export function qaFromMrDescription(description) {
+  const lines = String(description || '').replace(/\r\n/g, '\n').split('\n');
+  return sectionUnderHeading(lines, QA_STEPS_HEADING_PATTERN) || sectionUnderHeading(lines, QA_FALLBACK_HEADING_PATTERN);
+}
+
+async function qaFromWorktree(config, entry) {
+  let worktree = String(entry.worktreePath || '').trim();
+  if (!(await pathExists(worktree)) && entry.branch) {
+    worktree = await findWorktreeForBranch(config.rootWorkspace, entry.branch);
+  }
+  if (!worktree) return '';
+  try {
+    return (await fs.readFile(path.join(worktree, WORKTREE_QA_FILE), 'utf8')).trim();
+  } catch {
+    return '';
+  }
 }
 
 function textChunks(content, annotations = null) {
@@ -991,6 +1122,8 @@ function textChunks(content, annotations = null) {
 
 async function resolveQaSteps(config, entry, projectRef) {
   if (entry.qaInstructions) return { text: plainQaText(entry.qaInstructions), source: 'qa-file' };
+  const fromWorktree = await qaFromWorktree(config, entry);
+  if (fromWorktree) return { text: plainQaText(fromWorktree), source: 'worktree-qa-file' };
   try {
     const mr = await gitlabRequest(config, `/projects/${projectRef}/merge_requests/${entry.iid}`);
     const fromMr = qaFromMrDescription(mr?.description);
@@ -1028,14 +1161,202 @@ export function buildDeployedCommentRichText(config, entry, qaSteps) {
   return richText.slice(0, 100);
 }
 
+// Posts the "Live on acceptance" comment. With NOTION_COMMENT_VIA=mcp (default) it goes through
+// Claude Code and the Notion MCP, so it is posted as the developer (the way the team comments every
+// day) and mentions work without giving the integration "Read user information". The exact rich
+// text built here is passed through unchanged. If that fails, the integration token is the fallback.
+// Before every attempt the ticket's comments are checked, so an attempt that posted but reported an
+// error is never posted twice.
 async function postDeployedComment(config, entry, projectRef) {
   const qa = await resolveQaSteps(config, entry, projectRef);
   entry.qaSource = qa.source;
   const richText = buildDeployedCommentRichText(config, entry, qa.text);
+  if (await deployedCommentExists(config, entry)) {
+    print(`MR !${entry.iid}: the deploy comment is already on the ticket; not posting it again.`, colors.dim);
+    return;
+  }
+  if (config.commentVia === 'mcp' || !config.notionToken) {
+    const viaMcp = await postCommentViaMcp(config, entry, richText);
+    if (viaMcp.ok || (await deployedCommentExists(config, entry))) {
+      entry.commentVia = 'mcp';
+      return;
+    }
+    if (!config.notionToken) {
+      fail(`posting the deploy comment through the Notion MCP failed (${viaMcp.reason}); the next deploy pass retries.`);
+    }
+    print(`MR !${entry.iid}: posting through the Notion MCP failed (${viaMcp.reason}); trying the integration token.`, colors.yellow);
+  }
   await notionRequest(config, '/comments', {
     method: 'POST',
     body: { parent: { page_id: entry.pageId }, rich_text: richText },
   });
+  entry.commentVia = 'api';
+}
+
+function richTextPlain(items) {
+  return (Array.isArray(items) ? items : [])
+    .map((item) => String(item?.plain_text ?? item?.text?.content ?? ''))
+    .join('');
+}
+
+async function deployedCommentExists(config, entry) {
+  const title = String(entry.title || `MR !${entry.iid}`);
+  const lead = `${config.deployedComment}: ${title}`;
+  if (!config.notionToken) {
+    // Unreadable comments count as absent: better a rare duplicate than no QA hand-off.
+    return (await deployedCommentExistsViaMcp(config, entry, lead)) === true;
+  }
+  try {
+    let cursor = '';
+    for (let page = 0; page < 10; page += 1) {
+      const query = `block_id=${encodeURIComponent(entry.pageId)}&page_size=100${cursor ? `&start_cursor=${cursor}` : ''}`;
+      const result = await notionRequest(config, `/comments?${query}`);
+      for (const comment of result.results || []) {
+        if (richTextPlain(comment.rich_text).includes(lead)) return true;
+      }
+      if (!result.has_more || !result.next_cursor) break;
+      cursor = encodeURIComponent(result.next_cursor);
+    }
+  } catch {
+    // Cannot read comments: fall through and post; better a rare duplicate than no QA hand-off.
+  }
+  return false;
+}
+
+// One Notion task done through Claude Code (`claude -p`) and the Notion MCP, as the developer.
+// There is no integration token, so this is how mr-watch reads and writes tickets. The task's input
+// goes in a JSON file the agent reads; it answers with one tagged line that the caller parses.
+async function runNotionMcpTask(config, entry, { kind, payload, tools, instructions }) {
+  const claudeBin = await resolveClaudeBinary(config.claudeBin);
+  if (!claudeBin) return { ok: false, result: '', reason: 'Claude Code binary not found' };
+  const dir = path.join(config.rootWorkspace, MR_WATCH_DIR);
+  await fs.mkdir(dir, { recursive: true });
+  const payloadFile = path.join(dir, `${entry.iid}.${kind}.json`);
+  await writeJsonFile(payloadFile, payload);
+  const prompt =
+    `Read ${payloadFile}. ${instructions} ` +
+    `Do not call any tool except Read and ${tools.join(', ')}. Do not change anything else in Notion.`;
+  // Spawned without a shell: the prompt is an argument, never parsed by bash.
+  const args = ['-p', prompt, '--output-format', 'json', '--max-turns', '6', '--allowedTools', 'Read', ...tools];
+  // These tasks are mechanical (copy a payload into one tool call, read one value), so a small
+  // model does them; NOTION_MCP_MODEL=inherit uses the Claude Code default model instead.
+  if (config.notionMcpModel && config.notionMcpModel !== 'inherit') args.push('--model', config.notionMcpModel);
+  const logPath = path.join(dir, `${entry.iid}.notion.log`);
+  const output = await new Promise((resolve) => {
+    let stdout = '';
+    let stderr = '';
+    const child = spawn(claudeBin, args, { cwd: config.rootWorkspace, env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const timer = setTimeout(() => child.kill('SIGTERM'), config.commentTimeoutMinutes * 60_000);
+    child.stdout.on('data', (chunk) => (stdout += chunk));
+    child.stderr.on('data', (chunk) => (stderr += chunk));
+    child.on('exit', (code) => {
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr });
+    });
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      resolve({ code: 1, stdout, stderr: String(error?.message || error) });
+    });
+  });
+  await fs.appendFile(
+    logPath,
+    `\n--- ${new Date().toISOString()} ${kind} exit ${output.code} ---\n${output.stdout}\n${output.stderr}\n`,
+  ).catch(() => {});
+  let result = '';
+  let isError = output.code !== 0;
+  try {
+    const parsed = JSON.parse(output.stdout);
+    result = String(parsed.result || '');
+    isError = isError || Boolean(parsed.is_error);
+  } catch {
+    result = output.stdout;
+  }
+  const reason = `${(result || output.stderr || `exit ${output.code}`).replace(/\s+/g, ' ').trim().slice(0, 300)}; log: ${path.relative(
+    config.rootWorkspace,
+    logPath,
+  )}`;
+  return { ok: !isError, result, reason };
+}
+
+export async function postCommentViaMcp(config, entry, richText) {
+  const tool = config.mcpCommentTool;
+  const run = await runNotionMcpTask(config, entry, {
+    kind: 'comment',
+    payload: { page_id: entry.pageId, rich_text: richText },
+    tools: [tool],
+    instructions:
+      'Post one comment on a Notion page: the file holds "page_id" and "rich_text". ' +
+      `Call ${tool} exactly once with that page_id and that rich_text array, unchanged: do not rewrite, ` +
+      'reorder, shorten, or add anything, and do not use the markdown parameter. ' +
+      'If the call succeeds, answer with the single word POSTED. If it fails, answer FAILED: followed by the error.',
+  });
+  if (run.ok && /^\s*POSTED\b/.test(run.result)) return { ok: true };
+  return { ok: false, reason: run.reason };
+}
+
+// The answer line of a status read: "STATUS: <value>", "(none)" for an empty property.
+export function parseMcpStatusAnswer(result) {
+  const match = String(result || '').match(/^\s*STATUS:[ \t]*(.*)$/m);
+  if (!match) return null;
+  const value = match[1].trim().replace(/^["'`]|["'`]$/g, '').trim();
+  return /^\(?none\)?$/i.test(value) ? '' : value;
+}
+
+export async function readStatusViaMcp(config, entry) {
+  const tool = config.mcpFetchTool;
+  const run = await runNotionMcpTask(config, entry, {
+    kind: 'status-read',
+    payload: { page_id: entry.pageId, property: config.statusPropertyName },
+    tools: [tool],
+    instructions:
+      'The file holds "page_id" and "property". ' +
+      `Call ${tool} once with id set to that page_id. Among the page properties, find the one named exactly "property". ` +
+      'Answer with a single line: STATUS: followed by its value exactly as shown, or STATUS: (none) when it has no value. ' +
+      'If the page has no such property, answer FAILED: property not found. If the call fails, answer FAILED: followed by the error.',
+  });
+  const status = run.ok ? parseMcpStatusAnswer(run.result) : null;
+  if (status === null) fail(`Could not read the ticket status through the Notion MCP (${run.reason}).`);
+  return status;
+}
+
+async function setStatusViaMcp(config, entry, targetStatus) {
+  const tool = config.mcpUpdatePageTool;
+  const run = await runNotionMcpTask(config, entry, {
+    kind: 'status-set',
+    payload: {
+      page_id: entry.pageId,
+      command: 'update_properties',
+      properties: { [config.statusPropertyName]: targetStatus },
+      allow_async: false,
+    },
+    tools: [tool],
+    instructions:
+      `Call ${tool} exactly once with the arguments in that file (page_id, command, properties, allow_async), unchanged. ` +
+      'If the call succeeds, answer with the single word UPDATED. If it fails, answer FAILED: followed by the error.',
+  });
+  if (!(run.ok && /^\s*UPDATED\b/.test(run.result))) {
+    fail(`Could not set the ticket status through the Notion MCP (${run.reason}).`);
+  }
+}
+
+// true / false, or null when the comments could not be read.
+export async function deployedCommentExistsViaMcp(config, entry, lead) {
+  const tool = config.mcpGetCommentsTool;
+  const run = await runNotionMcpTask(config, entry, {
+    kind: 'comment-check',
+    payload: { page_id: entry.pageId, text: lead },
+    tools: [tool],
+    instructions:
+      'The file holds "page_id" and "text". ' +
+      `Call ${tool} with that page_id and include_resolved true. If some discussions were left out ` +
+      '(shown-count below total-count), fetch the omitted ones by discussion_id too. ' +
+      'If any comment contains "text" (ignore mentions, links and formatting), answer with the single word FOUND; ' +
+      'otherwise answer NOT_FOUND. If a call fails, answer FAILED: followed by the error.',
+  });
+  if (!run.ok) return null;
+  if (/^\s*NOT_FOUND\b/.test(run.result)) return false;
+  if (/^\s*FOUND\b/.test(run.result)) return true;
+  return null;
 }
 
 export const DEFAULT_STATUS_ORDER = [
@@ -1065,8 +1386,9 @@ export function canAdvanceStatus(currentStatus, targetStatus, order = DEFAULT_ST
   return { allowed: true, reason: 'advance' };
 }
 
-async function readNotionStatus(config, pageId) {
-  const page = await notionRequest(config, `/pages/${encodeURIComponent(pageId)}`);
+async function readNotionStatus(config, entry) {
+  if (!config.notionToken) return readStatusViaMcp(config, entry);
+  const page = await notionRequest(config, `/pages/${encodeURIComponent(entry.pageId)}`);
   const match = Object.entries(page?.properties || {}).find(
     ([name]) => normalize(name) === normalize(config.statusPropertyName),
   );
@@ -1075,7 +1397,13 @@ async function readNotionStatus(config, pageId) {
   return String((property.type === 'status' ? property.status?.name : property.select?.name) || '').trim();
 }
 
-async function setNotionStatus(config, pageId, targetStatus) {
+// Only called once canAdvanceStatus allowed the move, so the ticket is not at targetStatus yet.
+async function setNotionStatus(config, entry, targetStatus) {
+  if (!config.notionToken) {
+    await setStatusViaMcp(config, entry, targetStatus);
+    return true;
+  }
+  const pageId = entry.pageId;
   const page = await notionRequest(config, `/pages/${encodeURIComponent(pageId)}`);
   const match = Object.entries(page?.properties || {}).find(
     ([name]) => normalize(name) === normalize(config.statusPropertyName),
@@ -1104,24 +1432,21 @@ async function deployPass(config, entry, projectRef) {
     entry.phase = 'done';
     return;
   }
-  // Never move a ticket backwards: if it already reached the deployed status or anything after
-  // it (Released), or sits in a status outside the ladder (Cancelled, Duplicate), leave the
-  // ticket alone, post nothing, and stop watching.
-  if (entry.pageId && !config.dryRun) {
-    const current = await readNotionStatus(config, entry.pageId);
-    const check = canAdvanceStatus(current, config.deployedStatus, config.statusOrder);
-    if (!check.allowed) {
-      entry.phase = 'done';
-      entry.deploySkippedReason = check.reason;
-      print(`MR !${entry.iid}: ticket is '${current || '(empty)'}'; not touching it (${check.reason}).`, colors.dim);
-      return;
-    }
-  }
+  // GitLab is checked first: Notion is only read once the deploy is out, since without a token
+  // every Notion read is a Claude Code run.
   if (!entry.mergeSha || !entry.mergedAt) {
     const mr = await gitlabRequest(config, `/projects/${projectRef}/merge_requests/${entry.iid}`);
     markMerged(entry, mr);
   }
-  const { pipeline, inProgress } = await findDeployPipeline(config, entry, projectRef);
+  const { pipeline, inProgress, missingJob } = await findDeployPipeline(config, entry, projectRef);
+  if (!pipeline && missingJob) {
+    print(
+      `MR !${entry.iid}: no ${entry.targetBranch} pipeline since the merge has a job named '${config.deployJobName}'; ` +
+        'check GITLAB_DEPLOY_JOB_NAME against the CI job that deploys.',
+      colors.yellow,
+    );
+    return;
+  }
   if (!pipeline) {
     print(
       `MR !${entry.iid}: not deployed to ${entry.targetBranch} yet${inProgress ? ' (pipeline running)' : ''}.`,
@@ -1135,14 +1460,30 @@ async function deployPass(config, entry, projectRef) {
     return;
   }
   if (config.dryRun) {
-    print(`[dry-run] MR !${entry.iid}: deployed in pipeline ${pipeline.id}; would comment and set '${config.deployedStatus}'.`, colors.yellow);
+    print(
+      `[dry-run] MR !${entry.iid}: deployed in pipeline ${pipeline.id}; would read the ticket status, then comment and set ` +
+        `'${config.deployedStatus}' unless the ticket is already there or past it.`,
+      colors.yellow,
+    );
     return;
   }
+  // Never move a ticket backwards: if it already reached the deployed status or anything after
+  // it (Released), or sits in a status outside the ladder (Cancelled, Duplicate), leave the
+  // ticket alone, post nothing, and stop watching. Once the comment is up the ticket was
+  // advanceable, so a retry after a failed status write skips the read.
   if (!entry.deployCommentAt) {
+    const current = await readNotionStatus(config, entry);
+    const check = canAdvanceStatus(current, config.deployedStatus, config.statusOrder);
+    if (!check.allowed) {
+      entry.phase = 'done';
+      entry.deploySkippedReason = check.reason;
+      print(`MR !${entry.iid}: ticket is '${current || '(empty)'}'; not touching it (${check.reason}).`, colors.dim);
+      return;
+    }
     await postDeployedComment(config, entry, projectRef);
     entry.deployCommentAt = new Date().toISOString();
   }
-  const changed = await setNotionStatus(config, entry.pageId, config.deployedStatus);
+  const changed = await setNotionStatus(config, entry, config.deployedStatus);
   entry.phase = 'done';
   entry.deployedAt = new Date().toISOString();
   entry.deployPipelineId = pipeline.id;
@@ -1152,6 +1493,26 @@ async function deployPass(config, entry, projectRef) {
     }.`,
     colors.green,
   );
+  if (config.cleanupAfterDeploy) await runTicketCleanup(config, entry);
+}
+
+// What the bridge did when it saw the ticket reach the cleanup status: remove the intake files,
+// the root handoff alias, and the ticket worktree when it is clean and pushed. Without a token the
+// bridge cannot poll, so mr-watch runs it right after it sets the status itself.
+async function runTicketCleanup(config, entry) {
+  const script = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'notion-polling-bridge.js');
+  const result = await runCommandCapture(
+    'node',
+    [script, '--workspace', config.rootWorkspace, '--cleanup-page-id', entry.pageId],
+    { cwd: config.rootWorkspace },
+  ).catch((error) => ({ code: 1, stdout: '', stderr: String(error?.message || error) }));
+  for (const line of String(result.stdout || '').split('\n')) {
+    const text = line.replace(/\x1b\[[0-9;]*m/g, '').trim();
+    if (text) print(`MR !${entry.iid}: ${text}`, colors.dim);
+  }
+  if (result.code !== 0) {
+    print(`MR !${entry.iid}: ticket cleanup failed: ${String(result.stderr || '').trim() || `exit ${result.code}`}`, colors.yellow);
+  }
 }
 
 async function resolveConfig(args, workspace) {
@@ -1205,6 +1566,23 @@ async function resolveConfig(args, workspace) {
     resolveFixed: parseBoolean(value('GITLAB_MR_WATCH_RESOLVE_FIXED'), true),
     autoMerge: parseBoolean(value('GITLAB_MR_WATCH_AUTO_MERGE'), true),
     discover: parseBoolean(value('GITLAB_MR_WATCH_DISCOVER'), true),
+    slackToken: value('SLACK_TOKEN'),
+    slackApiUrl: value('SLACK_API_URL', DEFAULT_SLACK_API_URL).replace(/\/$/, ''),
+    slackChannelId: value('SLACK_REVIEW_CHANNEL_ID'),
+    mergeRequestUserId: value('SLACK_MERGE_REQUEST_USER_ID'),
+    mergeRequestText: value('SLACK_MERGE_REQUEST_TEXT', DEFAULT_MERGE_REQUEST_TEXT),
+    commentVia: normalize(value('NOTION_COMMENT_VIA', 'mcp')) === 'api' ? 'api' : 'mcp',
+    // Without NOTION_API_TOKEN every Notion read and write goes through these Notion MCP tools.
+    mcpCommentTool: value('NOTION_MCP_COMMENT_TOOL', `${value('NOTION_MCP_TOOL_PREFIX', 'mcp__notion__notion-')}create-comment`),
+    notionMcpModel: value('NOTION_MCP_MODEL', 'haiku'),
+    mcpFetchTool: `${value('NOTION_MCP_TOOL_PREFIX', 'mcp__notion__notion-')}fetch`,
+    mcpUpdatePageTool: `${value('NOTION_MCP_TOOL_PREFIX', 'mcp__notion__notion-')}update-page`,
+    mcpGetCommentsTool: `${value('NOTION_MCP_TOOL_PREFIX', 'mcp__notion__notion-')}get-comments`,
+    cleanupAfterDeploy:
+      parseBoolean(value('NOTION_CLEANUP_ON_STATUS'), true) &&
+      normalize(value('NOTION_CLEANUP_STATUS', DEFAULT_DEPLOYED_STATUS)) ===
+        normalize(value('NOTION_DEPLOYED_STATUS', DEFAULT_DEPLOYED_STATUS)),
+    commentTimeoutMinutes: parseInteger(value('NOTION_COMMENT_TIMEOUT_MINUTES'), 5),
     mrAuthorId: Number(value('GITLAB_MR_AUTHOR_ID')) || 0,
     portTargets: parseList(value('GITLAB_PORT_TARGETS', 'acceptance,dev')).filter((branch) => branch !== targetBranch),
     dryRun: parseBoolean(getOptionalArg(args, 'dry-run', 'false'), false),
@@ -1386,7 +1764,12 @@ async function main(argv = process.argv) {
 
   const phase = normalize(getOptionalArg(args, 'phase', 'all'));
   if (!PHASES.has(phase)) fail('--phase must be review, deploy, or all.');
-  if (phase !== 'review' && !config.notionToken) fail('NOTION_API_TOKEN is required for the deploy phase.');
+  if (phase !== 'review' && !config.notionToken && !(await resolveClaudeBinary(config.claudeBin))) {
+    fail(
+      'The deploy phase needs NOTION_API_TOKEN, or Claude Code with the Notion MCP connected (`claude mcp list`) ' +
+        'to read and write the ticket. Install Claude Code or set GITLAB_REVIEW_CLAUDE_BIN.',
+    );
+  }
 
   const lockPath = await acquireLock(config.rootWorkspace);
   if (!lockPath) {
@@ -1408,6 +1791,7 @@ async function main(argv = process.argv) {
     const entries = Object.values(state.mrs).filter((entry) => !onlyIid || String(entry.iid) === onlyIid);
     for (const entry of entries) {
       entry.handledNotes = entry.handledNotes || {};
+      const before = JSON.parse(JSON.stringify(entry));
       // An MR merged during this pass gets its first deploy check on the next deploy pass.
       try {
         if (entry.phase === 'review' && phase !== 'deploy') {
@@ -1416,12 +1800,24 @@ async function main(argv = process.argv) {
           await deployPass(config, entry, config.projectRef);
         }
       } catch (error) {
-        print(`MR !${entry.iid}: ${error?.message || error}`, colors.yellow);
+        const message = String(error?.message || error);
+        print(`MR !${entry.iid}: ${message}`, colors.yellow);
+        if (/could not find user/i.test(message)) {
+          print(
+            '  The integration token cannot mention NOTION_DEPLOYED_MENTION_IDS (it lacks "Read user information"). ' +
+              'With NOTION_COMMENT_VIA=mcp the comment goes through Claude Code and the Notion MCP instead; check ' +
+              '`claude mcp list` shows notion connected and see .notion/mr-watch/<iid>.comment.log. ' +
+              'Nothing was posted or changed; the next deploy pass retries.',
+            colors.yellow,
+          );
+        }
       }
+      // A dry run reports what it would do and keeps the state as it was.
+      if (config.dryRun) continue;
       entry.checkedAt = new Date().toISOString();
       // Re-read so a registration made during a long agent run is not lost.
       const latest = await readWatchState(config.rootWorkspace);
-      latest.mrs[String(entry.iid)] = entry;
+      latest.mrs[String(entry.iid)] = mergeEntryChanges(before, entry, latest.mrs[String(entry.iid)]);
       await writeWatchState(config.rootWorkspace, latest);
     }
   } finally {

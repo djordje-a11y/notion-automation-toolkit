@@ -15,6 +15,16 @@ import fs from 'fs/promises';
 import path from 'path';
 import { spawn } from 'child_process';
 import { DEFAULT_WORKTREE_DIR, resolveWorktreeDir } from './notion-ide-worktree-config.js';
+import { isRootAliasName } from './notion-consume.js';
+import { DEFAULT_NOTION_MCP_MODEL, DEFAULT_NOTION_MCP_TOOL_PREFIX } from './notion-mcp.js';
+import {
+  dashedPageId,
+  fetchPageViaMcp,
+  fetchTicketViaMcp,
+  restDataSource,
+  restPropertiesToMcp,
+  updatePagePropertiesViaMcp,
+} from './notion-mcp-ticket.js';
 
 function resolveWorkspaceFromArgv(argv = process.argv, envWorkspace = '') {
   const envCandidate = String(envWorkspace || '').trim();
@@ -92,8 +102,7 @@ const DEFAULT_RULES = [
   '- Preserve security constraints and account isolation (no access widening fixes).',
   '- Keep scope minimal and explicit; call out behavior changes separately.',
   '- Include deterministic validation plan (targeted tests first, then confidence checks).',
-  '- After reading the handoff `.md` and confirming the prepared branch, rename chat to the branch name without configured prefix.',
-  '- Do not edit handoff `.md` contents. After the root alias is consumed (read + context built), delete `notion-handoff-<slug>.md` and/or `notion-handoff.md` from the repo root. Leave `.notion/handoffs/` archives alone. Remaining root aliases = unconsumed tickets.',
+  '- Do not edit handoff `.md` contents. After the root alias is consumed (read + context built), move it out of the repo root with the `notion-auto consume` command from the handoff, as a single command on its own. Do not use `rm` or `git clean`. If it fails, say so in one line and continue. Remaining root aliases = unconsumed tickets.',
   '- Output must include: ticket understanding, proposed branch name, solution approach, risks/blockers.',
   '',
   'Sprint / backlog rules (mandatory):',
@@ -457,13 +466,9 @@ function maskSecret(value) {
 }
 
 function buildRuntimeConfig(args, envValues) {
+  // Without a token every Notion read and write goes through Claude Code and the Notion MCP.
   const token = String(process.env.NOTION_API_TOKEN || envValues.NOTION_API_TOKEN || '').trim();
-  if (!token) {
-    fail(
-      'NOTION_API_TOKEN is required. Set it in shell or in an ignored local env file ' +
-        '(.notion.local, .env.local, scripts/.notion.local, or --env-file).',
-    );
-  }
+  const envValue = (key, fallback = '') => String(process.env[key] || envValues[key] || fallback).trim();
 
   const rootWorkspace = getOptionalArg(
     args,
@@ -491,10 +496,15 @@ function buildRuntimeConfig(args, envValues) {
   return {
     rootWorkspace,
     token,
+    notionVia: token ? 'api' : 'mcp',
+    notionMcpModel: envValue('NOTION_MCP_MODEL', DEFAULT_NOTION_MCP_MODEL),
+    notionMcpToolPrefix: envValue('NOTION_MCP_TOOL_PREFIX', DEFAULT_NOTION_MCP_TOOL_PREFIX),
+    claudeBin: envValue('GITLAB_REVIEW_CLAUDE_BIN'),
     apiUrl: String(process.env.NOTION_API_URL || envValues.NOTION_API_URL || DEFAULT_API_URL).replace(/\/$/, ''),
     apiVersion: String(process.env.NOTION_API_VERSION || envValues.NOTION_API_VERSION || DEFAULT_API_VERSION).trim(),
     envFile: resolveEnvFileCandidate(getOptionalArg(args, 'env-file')),
-    pageId: getRequiredArg(args, 'page-id', '--page-id'),
+    // Accepts a page id with or without dashes, or the ticket URL.
+    pageId: dashedPageId(getRequiredArg(args, 'page-id', '--page-id')),
     maxComments: parseInteger(
       getOptionalArg(args, 'max-comments', String(DEFAULT_MAX_COMMENTS)),
       DEFAULT_MAX_COMMENTS,
@@ -849,7 +859,64 @@ function buildCursorAgentChildEnv(config, extra = {}) {
   return env;
 }
 
+// Notion data read through the MCP during this process. The worktree re-run of intake runs in the
+// same process, so it reuses the ticket instead of fetching it again.
+const mcpCache = { tickets: new Map(), pages: new Map(), dataSources: new Map() };
+
+function mcpOptions(config) {
+  return {
+    cwd: config.rootWorkspace || process.cwd(),
+    model: config.notionMcpModel,
+    claudeBin: config.claudeBin,
+    toolPrefix: config.notionMcpToolPrefix,
+    logPath: path.resolve(config.rootWorkspace || process.cwd(), '.notion/intake/notion-mcp.log'),
+  };
+}
+
+function cacheDataSource(dataSource, page) {
+  if (!dataSource?.id) return;
+  mcpCache.dataSources.set(dataSource.id, dataSource);
+  const databaseId = page?.parent?.database_id;
+  if (databaseId) mcpCache.dataSources.set(databaseId, dataSource);
+}
+
+// The REST calls intake makes, answered through the Notion MCP: pages (the ticket and its
+// sub-items), the data source schema (sprint options), and page property updates (sprint).
+async function mcpNotionRequest(config, endpointPath, { method = 'GET', body = null } = {}) {
+  const route = endpointPath.split('?')[0];
+  const pageMatch = route.match(/^\/pages\/([^/]+)$/);
+  const sourceMatch = route.match(/^\/(?:data_sources|databases)\/([^/]+)$/);
+  if (sourceMatch && method === 'GET') {
+    const dataSource = mcpCache.dataSources.get(dashedPageId(decodeURIComponent(sourceMatch[1])));
+    if (!dataSource) fail(`Data source ${sourceMatch[1]} was not read through the Notion MCP.`);
+    return restDataSource(dataSource);
+  }
+  if (pageMatch) {
+    const pageId = dashedPageId(decodeURIComponent(pageMatch[1]));
+    if (method === 'GET') {
+      if (!mcpCache.pages.has(pageId)) {
+        const schema = [...mcpCache.dataSources.values()][0]?.schema || {};
+        mcpCache.pages.set(pageId, await fetchPageViaMcp({ ...mcpOptions(config), pageRef: pageId, schema }));
+      }
+      return structuredClone(mcpCache.pages.get(pageId));
+    }
+    if (method === 'PATCH' && body?.properties) {
+      await updatePagePropertiesViaMcp({ ...mcpOptions(config), pageId, properties: restPropertiesToMcp(body.properties) });
+      const page = mcpCache.pages.get(pageId) || { object: 'page', id: pageId, properties: {} };
+      for (const [name, value] of Object.entries(body.properties)) {
+        const previous = page.properties[name] || {};
+        const type = previous.type || Object.keys(value)[0];
+        page.properties[name] = { ...previous, ...value, type };
+      }
+      mcpCache.pages.set(pageId, page);
+      return structuredClone(page);
+    }
+  }
+  fail(`Notion request ${method} ${route} is not available through the Notion MCP.`);
+}
+
 async function notionRequest(config, endpointPath, { method = 'GET', body = null } = {}) {
+  if (config.notionVia === 'mcp') return mcpNotionRequest(config, endpointPath, { method, body });
   const endpoint = endpointPath.startsWith('/')
     ? `${config.apiUrl}${endpointPath}`
     : `${config.apiUrl}/${endpointPath}`;
@@ -880,10 +947,12 @@ async function notionRequest(config, endpointPath, { method = 'GET', body = null
 
 function plainTextFromRichText(entries) {
   const list = Array.isArray(entries) ? entries : [];
+  // Keep each segment's own spaces: Notion splits text at links, code and bold, and the
+  // space before or after such a span lives in the neighbouring segment.
   return list
-    .map((entry) => String(entry?.plain_text || '').trim())
-    .filter(Boolean)
-    .join('');
+    .map((entry) => String(entry?.plain_text || ''))
+    .join('')
+    .trim();
 }
 
 function propertyValueToText(property) {
@@ -1013,6 +1082,30 @@ function pickSprintOptionForWeek(optionNames, weekNumber) {
   return containsWeek || '';
 }
 
+const SPRINT_MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+
+// Release-named sprints ("Sprint November 17th Release", "Sprint Oct 6 Release"): the current
+// sprint is the one whose release date is today or the nearest one after it. Names carry no
+// year, so a date more than half a year back is read as next year (December -> January).
+export function pickSprintOptionForReleaseDate(optionNames, today = new Date()) {
+  const start = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+  const candidates = (Array.isArray(optionNames) ? optionNames : [])
+    .map((name) => String(name || '').trim())
+    .map((name) => {
+      const match = name.match(/^sprint\s+([a-z]+)\.?\s+(\d{1,2})(?:st|nd|rd|th)?\b.*release/i);
+      if (!match) return null;
+      const month = SPRINT_MONTHS.indexOf(match[1].slice(0, 3).toLowerCase());
+      const day = Number.parseInt(match[2], 10);
+      if (month < 0 || !(day >= 1 && day <= 31)) return null;
+      let date = new Date(start.getFullYear(), month, day);
+      if (start - date > 183 * 86_400_000) date = new Date(start.getFullYear() + 1, month, day);
+      return { name, date };
+    })
+    .filter((entry) => entry && entry.date >= start)
+    .sort((left, right) => left.date - right.date);
+  return candidates[0]?.name || '';
+}
+
 function extractSelectOptionNames(propertySchema) {
   if (!propertySchema || typeof propertySchema !== 'object') return [];
   const type = String(propertySchema.type || '').trim();
@@ -1065,11 +1158,15 @@ async function resolveCurrentSprintName(config, page) {
   if (matched) {
     return { sprintName: matched, source: `iso-week-${weekNumber}` };
   }
+  const byRelease = pickSprintOptionForReleaseDate(options);
+  if (byRelease) {
+    return { sprintName: byRelease, source: 'next-release-date' };
+  }
 
   return {
     sprintName: '',
     source: 'unresolved',
-    reason: `Could not resolve current sprint for ISO week ${weekNumber}. Set NOTION_CURRENT_SPRINT.`,
+    reason: `Could not resolve current sprint for ISO week ${weekNumber} or an upcoming "Sprint <Month> <day> Release" option. Set NOTION_CURRENT_SPRINT.`,
   };
 }
 
@@ -1469,7 +1566,59 @@ function normalizeComment(comment) {
   };
 }
 
+// The ticket's files fetched through the MCP, saved where downloadAssets would save them.
+async function writeMcpFiles(config, page, files) {
+  const outputDir = path.isAbsolute(config.outputDir) ? config.outputDir : path.resolve(process.cwd(), config.outputDir);
+  const assetsDir = path.join(outputDir, 'assets', sanitizeFilename(config.pageId, 'ticket'));
+  const assets = [];
+  const usedNames = new Set();
+  for (const file of files) {
+    const asset = buildAssetRecord({ source: 'block', kind: file.kind, name: file.name, url: page.url || file.ref });
+    if (!asset) continue;
+    assets.push(asset);
+    if (!config.downloadAttachments) continue;
+    if (!file.data) {
+      asset.downloadError = file.error || 'no file data';
+      continue;
+    }
+    const ext = path.extname(file.name);
+    const base = sanitizeFilename(path.basename(file.name, ext), 'attachment');
+    let filename = `${base}${ext}`;
+    for (let index = 2; usedNames.has(filename.toLowerCase()); index += 1) filename = `${base}-${index}${ext}`;
+    usedNames.add(filename.toLowerCase());
+    const targetPath = path.join(assetsDir, filename);
+    await fs.mkdir(assetsDir, { recursive: true });
+    await fs.writeFile(targetPath, Buffer.from(file.data, 'base64'));
+    asset.localPath = resolveRepoRelativePath(targetPath);
+  }
+  return assets;
+}
+
+async function getPageDetailsViaMcp(config) {
+  let ticket = mcpCache.tickets.get(config.pageId);
+  if (!ticket) {
+    const maxFiles = config.downloadAttachments ? Math.max(0, Number(config.attachmentsMax || DEFAULT_ATTACHMENTS_MAX)) : 0;
+    ticket = await fetchTicketViaMcp({ ...mcpOptions(config), pageRef: config.pageId, maxFiles });
+    mcpCache.tickets.set(config.pageId, ticket);
+    mcpCache.pages.set(ticket.page.id, ticket.page);
+    cacheDataSource(ticket.dataSource, ticket.page);
+    print(`Read the ticket through the Notion MCP (${config.notionMcpModel}, $${ticket.costUsd.toFixed(4)}).`, colors.dim);
+  }
+  const page = structuredClone(mcpCache.pages.get(ticket.page.id) || ticket.page);
+  const comments = ticket.comments.slice(-Math.max(1, Number(config.maxComments || DEFAULT_MAX_COMMENTS)));
+  const files = await writeMcpFiles(config, page, ticket.files);
+  return {
+    page,
+    comments,
+    files,
+    bodyLines: ticket.bodyLines,
+    bodyText: ticket.bodyLines.join('\n').trim(),
+    blocksCount: ticket.bodyLines.length,
+  };
+}
+
 async function getPageDetails(config) {
+  if (config.notionVia === 'mcp') return getPageDetailsViaMcp(config);
   const page = await notionRequest(config, `/pages/${config.pageId}`, { method: 'GET' });
   const commentsPayload = await notionRequest(
     config,
@@ -1557,6 +1706,7 @@ function buildIdeHandoffBody({
   promptText,
   worktreePath,
   rootWorkspacePath,
+  aliasPath = '',
 }) {
   const archiveLine =
     archiveHandoffPath && archiveHandoffPath !== relativeHandoffPath
@@ -1568,6 +1718,20 @@ function buildIdeHandoffBody({
   const rootWorkspaceLine = String(rootWorkspacePath || '').trim()
     ? `- **Root workspace:** \`${String(rootWorkspacePath).trim()}\``
     : '';
+  // Only a root alias has something to consume; the branch archive stays where it is.
+  const consumeSection = isRootAliasName(path.basename(aliasPath))
+    ? [
+        'CONSUME ROOT ALIAS (mandatory):',
+        'After you have read this handoff and built context, run this one command on its own (do not chain it with other commands):',
+        '',
+        '```bash',
+        `notion-auto consume "${aliasPath}"`,
+        '```',
+        '',
+        'It moves this file to the system trash, where it can be restored. Do not use `rm` or `git clean`, and do not edit the file. If the command fails, say so in one line and continue with the ticket. Remaining root `notion-handoff-*.md` files mean unconsumed tickets.',
+        '',
+      ]
+    : [];
   return [
     '# Cursor IDE Agent — Notion handoff',
     '',
@@ -1585,9 +1749,7 @@ function buildIdeHandoffBody({
     'Only modify files under the worktree path listed above for this ticket. Do not mix files from other tasks/worktrees.',
     'Branch handoff archives are kept in `.notion/handoffs/` and stable aliases are refreshed on each run.',
     '',
-    'CONSUME AND CLEAN ROOT ALIAS (mandatory):',
-    'After you have read this handoff and built context, delete the root alias file you attached (`notion-handoff-<slug>.md` and/or `notion-handoff.md`). Do not edit its contents. Do not delete `.notion/handoffs/` archives. Remaining root `notion-handoff-*.md` files mean unconsumed tickets.',
-    '',
+    ...consumeSection,
     '---',
     '',
     promptText.trimEnd(),
@@ -2691,6 +2853,7 @@ async function writeIntakeFiles(config, context, promptText) {
       const aliasBody = buildIdeHandoffBody({
         branchLabel,
         relativeHandoffPath: resolveRepoRelativePath(handoffAliasPath),
+        aliasPath: handoffAliasPath,
         archiveHandoffPath: resolveRepoRelativePath(handoffPath),
         promptText: handoffPrompt,
         worktreePath: process.cwd(),
@@ -2716,6 +2879,7 @@ async function writeIntakeFiles(config, context, promptText) {
       const rootAliasBody = buildIdeHandoffBody({
         branchLabel,
         relativeHandoffPath: resolveRepoRelativePathFrom(rootWorkspace, rootHandoffAliasPath),
+        aliasPath: rootHandoffAliasPath,
         archiveHandoffPath: resolveRepoRelativePathFrom(rootWorkspace, handoffPath),
         promptText: handoffPrompt,
         worktreePath: process.cwd(),
@@ -2771,11 +2935,12 @@ async function writeIntakeFiles(config, context, promptText) {
 
 async function dispatchAgent(config, files, context, gitPreparation) {
   const configuredCommand = String(config.agentCommand || '').trim();
-  if (!configuredCommand) {
-    fail(
-      'Dispatch requested but NOTION_AGENT_COMMAND is not configured. ' +
-        'Set it in .notion.local or pass --agent-command.',
-    );
+  // --dispatch still prepares the branch and worktree; running an agent after intake is optional.
+  // The team works from the handoff in an IDE chat, so no NOTION_AGENT_COMMAND (or "none"/"off")
+  // just stops here with the handoff ready.
+  if (!configuredCommand || ['none', 'off', 'false', 'disabled'].includes(normalize(configuredCommand))) {
+    print('No NOTION_AGENT_COMMAND configured: no agent started; the handoff is ready to attach.', colors.dim);
+    return;
   }
 
   let chatId = '';
@@ -2916,12 +3081,16 @@ async function main(argv = process.argv) {
     config.envFile = loadedEnv.source;
   }
 
-  print(`notion token: ${maskSecret(config.token)} (masked)`, colors.dim);
+  if (config.notionVia === 'mcp') {
+    print(`notion: through Claude Code and the Notion MCP (no NOTION_API_TOKEN), model ${config.notionMcpModel}`, colors.dim);
+  } else {
+    print(`notion token: ${maskSecret(config.token)} (masked)`, colors.dim);
+  }
   print(`workspace: ${process.cwd()}`, colors.dim);
   if (loadedEnv.source) {
     print(`notion env source: ${loadedEnv.source}`, colors.dim);
   }
-  print(`api: ${config.apiUrl} (version ${config.apiVersion})`, colors.dim);
+  if (config.notionVia === 'api') print(`api: ${config.apiUrl} (version ${config.apiVersion})`, colors.dim);
   print(`page: ${config.pageId}`, colors.dim);
   print(`dispatch: ${config.dispatch ? 'yes' : 'no'}`, colors.dim);
   if (config.dispatch) {
@@ -2929,7 +3098,7 @@ async function main(argv = process.argv) {
       `git prep: ${config.gitPrepareBranch ? 'enabled' : 'disabled'} (base=${config.gitBaseBranch}, remote=${config.gitRemote})`,
       colors.dim,
     );
-    print(`cursor chat creation: ${config.agentCreateChat ? 'enabled' : 'disabled'}`, colors.dim);
+    if (config.agentCreateChat) print('cursor chat creation: enabled', colors.dim);
   }
 
   const pageSnapshot = await getPageDetails(config);
@@ -3109,7 +3278,7 @@ async function main(argv = process.argv) {
 
   if (config.dispatch) {
     await dispatchAgent(config, files, context, gitPreparation);
-    print('Agent dispatch completed.', colors.green);
+    print('Intake dispatch completed.', colors.green);
   } else {
     print('Dispatch skipped (use --dispatch to run agent command).', colors.yellow);
   }

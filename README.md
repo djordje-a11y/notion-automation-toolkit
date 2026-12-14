@@ -121,7 +121,7 @@ notion-auto check        --workspace /path/to/repo
 notion-auto start        --workspace /path/to/repo
 notion-auto stop         --workspace /path/to/repo
 notion-auto bridge       --workspace /path/to/repo
-notion-auto intake       --workspace /path/to/repo --page-id <notion-page-id> --dispatch
+notion-auto intake       --workspace /path/to/repo --page-id <notion-page-id or ticket URL> --dispatch   # no token: reads the ticket through the Notion MCP
 notion-auto reply-latest --workspace /path/to/repo --page-id <notion-page-id> --body "Fix is implemented."
 notion-auto reply-latest --workspace /path/to/repo --page-id <notion-page-id> --body-file ./reply.md --set-status "Done(Not released)"
 notion-auto tickets      --workspace /path/to/repo
@@ -133,6 +133,7 @@ notion-auto review       --mr-iid 42
 notion-auto review-run   --mr-iid 42
 notion-auto review-comment --mr-iid 42 --body "Consider X instead of Y"
 notion-auto slack-review --check
+notion-auto consume      notion-handoff-<slug>.md   # move a read handoff to the system trash
 ```
 
 Always run/start/stop via `notion-auto` when validating toolkit behavior.
@@ -279,21 +280,43 @@ NOTION_CLEANUP_STATUS="Done(Not released)"
 
 `GITLAB_ACCEPTANCE_REVIEWER_IDS` overrides the reviewers on the port MRs; it defaults to `GITLAB_REVIEWER_IDS`. `notion-auto push` ports the same way.
 
+## Ticket agents: one background Claude session per ticket
+
+With this on, a ticket that moves to the trigger status starts its own Claude Code session in the ticket worktree, so nobody opens a chat and attaches the handoff. It is off by default. In `.notion.local`:
+
+```bash
+NOTION_AGENT_COMMAND='notion-auto launch'
+NOTION_AGENT_LAUNCH_MAX_PARALLEL="3"          # sessions working at once; the rest wait in a queue
+NOTION_AGENT_LAUNCH_PERMISSION_MODE="auto"    # auto, acceptEdits, plan or manual
+# NOTION_AGENT_LAUNCH_MODEL="opus"            # empty = your Claude default model
+# NOTION_AGENT_LAUNCH_NOTIFY="false"          # no desktop notifications
+```
+
+Requirements: the Claude Code CLI signed in, `NOTION_AGENT_WORKTREE_MODE=true`, and the repository trusted (run `claude` in it once).
+
+1. Intake runs `notion-auto launch` after it wrote the handoff; that starts `claude --bg` named after the ticket.
+2. `claude agents` lists every session; open one with Enter, or run `claude attach <id>`. A session that needs you shows as blocked and does not use a slot.
+3. The agent implements the ticket, then shows the MR title, description and QA steps and asks before shipping. The prompt tells it not to commit, push or write to Notion or GitLab before you confirm; this is an instruction, not a technical block.
+4. A ticket triggered again continues its own session. If that session is working or has an open question, the new request waits until it is free.
+5. Before the bridge removes a ticket worktree it stops the session. The conversation is kept.
+
+The bridge starts queued tickets on each poll (`[launch]` in its output). Other commands: `notion-auto launch --list`, `notion-auto launch --drain`, `notion-auto launch --stop --page-id <id>`. State lives in `.notion/agent-sessions.json`. A start that fails five times is dropped with a notification; trigger the ticket again, or use its handoff as before.
+
 ## MR Watch: fix review threads, merge, report the deploy
 
 `notion-auto mr-watch` follows every MR of ours into acceptance (and its dev port) until it is live. Reviewers comment on it; every 15 minutes the watcher checks it again, fixes their threads, and merges it once it is approved and green:
 
 - **Which MRs**: the ones `done` or `push` registered, plus, at the start of every review pass, every other open MR you authored (`GITLAB_MR_AUTHOR_ID`, else the token's user) into `GITLAB_TARGET_BRANCH` or a port target (`dev`). That covers MRs opened by hand or with the meetric-mr-create skill. Drafts are skipped until they are marked ready. The ticket comes from the local intake files or, failing that, the Notion link in the MR description. A found MR into `dev` is treated like a port MR (merged, never touches the ticket). An existing `<branch>-dev` MR is kept in step with the review fixes; no new dev MR is opened. `GITLAB_MR_WATCH_DISCOVER=false` turns discovery off.
 - **Review pass** (every 15 minutes): unresolved review threads go to an unattended agent (`GITLAB_MR_WATCH_AGENT`, default `claude`) in the ticket worktree. The agent edits and commits but never pushes or talks to GitLab. The watcher then pushes, cherry-picks the fix onto the `<branch>-dev` port MR, replies on each thread ("Fixed in <sha>" or the agent's reason for leaving it), and resolves the fixed threads. Threads the agent declines stay open for a person. An MR with no local worktree for its branch (opened elsewhere, or the worktree was removed) can still merge, but its threads need a person; the watcher looks for the worktree again on every pass. At most `GITLAB_MR_WATCH_MAX_FIX_ROUNDS` (5) rounds per MR. The dev port MR has no worktree, so threads opened on it need a person; reviewers should comment on the acceptance MR.
-- **Merge**: when no thread is open, a reviewer approved after the last automatic fix, the pipeline passed, and GitLab reports the MR mergeable, the watcher merges it (`GITLAB_MR_WATCH_AUTO_MERGE=false` stops at "ready to merge"). The acceptance and dev MRs are merged independently. Once the dev MR merges, it is no longer watched; it never comments on or changes the ticket.
-- **Deploy pass** (every 15 minutes after the merge): once `GITLAB_DEPLOY_JOB_NAME` (default `deploy-<target>`) succeeded in a target-branch pipeline that contains the merge commit, the watcher comments on the Notion ticket (`NOTION_DEPLOYED_COMMENT`, mentioning `NOTION_DEPLOYED_MENTION_IDS`) and sets `NOTION_DEPLOYED_STATUS`. The comment tags QA (Ognjen) and has three parts: "Live on acceptance: <MR title>", **How to test on acceptance** (the steps the agent wrote to `.notion/qa-instructions.md` and passed with `--qa-file`; for MRs registered without it, the Verification / How to test section of the MR description), and **How to confirm** (`NOTION_QA_CONFIRM_TEXT`: reply "Confirmed on acceptance", or reply with what went wrong). The deploy job decides, not the pipeline status: a newer merge often cancels the rest of the pipeline after the deploy succeeded. It never moves a ticket backwards: if the ticket is already `Done(Not released)` or `Released`, or in a status outside `NOTION_STATUS_ORDER` (`Cancelled`, `Duplicate`), it posts nothing, leaves the status alone, and stops watching the MR.
+- **Merge**: when no thread is open, a reviewer approved after the last automatic fix, the pipeline passed, and GitLab reports the MR mergeable, the watcher merges it (`GITLAB_MR_WATCH_AUTO_MERGE=false` stops at "ready to merge"). With merging off and `SLACK_MERGE_REQUEST_USER_ID` set, the watcher then replies in the MR notifier's thread in `SLACK_REVIEW_CHANNEL_ID`, tagging that person: "MR !<iid> is approved, can you please merge it?" (`SLACK_MERGE_REQUEST_TEXT`). It asks once per head commit: a new push that gets approved again is asked for again. `SLACK_TOKEN` needs the `chat:write` scope; without it, or when the notifier message is not found, the watcher prints why and retries on the next pass. The acceptance and dev MRs are merged independently. Once the dev MR merges, it is no longer watched; it never comments on or changes the ticket.
+- **Deploy pass** (every 15 minutes after the merge): once `GITLAB_DEPLOY_JOB_NAME` (default `deploy-<target>`) succeeded in a target-branch pipeline that contains the merge commit, the watcher comments on the Notion ticket (`NOTION_DEPLOYED_COMMENT`, mentioning `NOTION_DEPLOYED_MENTION_IDS`) and sets `NOTION_DEPLOYED_STATUS`. The comment tags QA (Ognjen) and has three parts: "Live on acceptance: <MR title>", **How to test on acceptance** (the steps the agent wrote to `.notion/qa-instructions.md` and passed with `--qa-file`; for MRs registered without it, the Verification / How to test section of the MR description), and **How to confirm** (`NOTION_QA_CONFIRM_TEXT`: reply "Confirmed on acceptance", or reply with what went wrong). The deploy job decides, not the pipeline status: a newer merge often cancels the rest of the pipeline after the deploy succeeded. The comment is posted through Claude Code and the Notion MCP (`NOTION_COMMENT_VIA=mcp`, the default), so it comes from your Notion account and the mention works without extra integration permissions; the exact comment text is passed through unchanged (log: `.notion/mr-watch/<iid>.comment.log`). If that fails, the integration token is the fallback (`NOTION_COMMENT_VIA=api` uses only the token; mentions then need the integration's "Read user information" capability). The ticket's comments are checked first, so a comment is never posted twice. It never moves a ticket backwards: if the ticket is already `Done(Not released)` or `Released`, or in a status outside `NOTION_STATUS_ORDER` (`Cancelled`, `Duplicate`), it posts nothing, leaves the status alone, and stops watching the MR. Notion is only read once the deploy job succeeded. Without `NOTION_API_TOKEN` (leave it unset) the status read, the status write and the duplicate-comment check go through Claude Code and the Notion MCP too (log: `.notion/mr-watch/<iid>.notion.log`). After setting the status it cleans up after the ticket like the bridge does on `NOTION_CLEANUP_STATUS`: intake files, the root handoff alias, and the ticket worktree when it is clean and pushed (`notion-auto cleanup --page-id <id>` does the same by hand). With no token the bridge can not poll, so run `notion-auto mr-watch` from cron.
 
 ```bash
 GITLAB_MR_WATCH="true"
 GITLAB_MR_WATCH_AGENT="claude"
 GITLAB_MR_WATCH_REVIEW_INTERVAL_SECONDS="900"
 GITLAB_MR_WATCH_DEPLOY_INTERVAL_SECONDS="900"
-GITLAB_DEPLOY_JOB_NAME="deploy-acceptance"
+GITLAB_DEPLOY_JOB_NAME="nonprod-acceptance-deploy"
 NOTION_DEPLOYED_STATUS="Done(Not released)"
 NOTION_DEPLOYED_COMMENT="Live on acceptance"
 # NOTION_QA_CONFIRM_TEXT="If it works as described, reply ... "
@@ -464,8 +487,9 @@ Per workspace, the toolkit writes:
 - `.notion/intake/assets/<page-id>/*` (downloaded ticket attachments when enabled)
 - `.notion/handoffs/<branch-flat>.agent-handoff.md`
 - `notion-handoff.md` (stable alias that always points to the latest handoff)
-- `notion-handoff-<slug>.md` (named root alias; deleted by the agent after consume so remaining files = unconsumed tickets)
-- `notion-review-<iid>.md` and `notion-review.md` (review handoffs when assigned on GitLab; deleted after consume / successful `review-run`)
+- `notion-handoff-<slug>.md` (named root alias; moved to the system trash by the agent with `notion-auto consume`, so remaining files = unconsumed tickets)
+- `notion-review-<iid>.md` and `notion-review.md` (review handoffs when assigned on GitLab; moved to the system trash after consume; deleted after a successful `review-run`)
+- `.notion/consumed/*` (only when `notion-auto consume` finds no usable system trash, e.g. `gio` is missing; safe to clear by hand)
 - `.notion/reviews/<iid>-<slug>.review.md`
 - `.notion/reviews/<iid>.agent.log` (when auto-dispatch runs in the background)
 - `.notion/runtime.json`

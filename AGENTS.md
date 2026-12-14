@@ -195,13 +195,15 @@ Success criteria:
   - `notion-handoff.md` in repo root
   - `.notion/handoffs/<branch>.agent-handoff.md`
 - User can attach `@notion-handoff.md` in Cursor chat.
-- After the agent reads the handoff and builds context, it must delete the root alias (`notion-handoff-<slug>.md` / `notion-handoff.md`). Remaining root handoff files = unconsumed tickets.
+- After the agent reads the handoff and builds context, it must move the root alias (`notion-handoff-<slug>.md` / `notion-handoff.md`) out of the root with `notion-auto consume <file>` (to the system trash, or `.notion/consumed/` when there is none). Remaining root handoff files = unconsumed tickets.
 
 Manual intake test (bypasses polling — useful for debugging):
 
 ```bash
 notion-auto intake --workspace /path/to/target-repo --page-id <notion-page-id> --dispatch
 ```
+
+Without `NOTION_API_TOKEN` (leave it unset), intake reads the ticket through Claude Code and the Notion MCP: one small-model run (`NOTION_MCP_MODEL`, default `haiku`, about one cent) fetches the page, its data source, its comments and the images it cites, and the script converts the raw results, so the handoff matches the token version. The Sprint assignment is written through the MCP too. `--page-id` also takes the ticket URL. The bridge can not poll without a token, so start intake by hand for each ticket; `claude mcp list` must show `notion` connected. Log: `.notion/intake/notion-mcp.log`.
 
 ### Phase 6 — Optional GitLab done-flow
 
@@ -239,7 +241,7 @@ Agents must write the MR title and description by following the `meetric-mr-crea
 ```bash
 GITLAB_MR_WATCH="true"
 GITLAB_MR_WATCH_AGENT="claude"
-GITLAB_DEPLOY_JOB_NAME="deploy-acceptance"
+GITLAB_DEPLOY_JOB_NAME="nonprod-acceptance-deploy"
 NOTION_DEPLOYED_STATUS="Done(Not released)"
 NOTION_DEPLOYED_COMMENT="Live on acceptance"
 NOTION_DEPLOYED_MENTION_IDS="<Ognjen's Notion user id>"
@@ -248,7 +250,7 @@ NOTION_DEPLOYED_MENTION_IDS="<Ognjen's Notion user id>"
 The bridge then runs `notion-auto mr-watch` on two timers:
 
 - Every 15 minutes (`GITLAB_MR_WATCH_REVIEW_INTERVAL_SECONDS`): it first starts watching any of your own open, non-draft MRs into `acceptance` or `dev` that nothing registered yet (opened by hand or with meetric-mr-create; `GITLAB_MR_WATCH_DISCOVER=false` turns that off). Then unresolved review threads on the acceptance MR go to the agent in the ticket worktree. The watcher pushes its commits, cherry-picks them onto the `-dev` port MR, replies on each thread, and resolves the fixed ones; threads the agent declines (and threads on the dev MR) stay open for a person. When an MR has no open thread, a reviewer approved after the last automatic fix, and the pipeline passed, it merges that MR. The acceptance and dev MRs merge independently.
-- Every 15 minutes (`GITLAB_MR_WATCH_DEPLOY_INTERVAL_SECONDS`) after the acceptance merge: once `GITLAB_DEPLOY_JOB_NAME` succeeded in an `acceptance` pipeline that contains the merge commit, it comments on the ticket mentioning `NOTION_DEPLOYED_MENTION_IDS` (QA): "Live on acceptance", the QA test steps, and how to confirm (reply "Confirmed on acceptance" or describe what failed). It then sets the status to `Done(Not released)`, which also removes the ticket worktree. The dev merge never changes the ticket. `Released` is set by hand after the production release.
+- Every 15 minutes (`GITLAB_MR_WATCH_DEPLOY_INTERVAL_SECONDS`) after the acceptance merge: once `GITLAB_DEPLOY_JOB_NAME` succeeded in an `acceptance` pipeline that contains the merge commit, it comments on the ticket mentioning `NOTION_DEPLOYED_MENTION_IDS` (QA): "Live on acceptance", the QA test steps, and how to confirm (reply "Confirmed on acceptance" or describe what failed). The comment is posted as you through Claude Code and the Notion MCP (`NOTION_COMMENT_VIA=mcp`, default; the token is the fallback), so `claude mcp list` must show `notion` connected. It then sets the status to `Done(Not released)` and cleans up after the ticket (intake files, root handoff alias, and the worktree when it is clean and pushed; by hand: `notion-auto cleanup --page-id <id>`). Without `NOTION_API_TOKEN` the status read and write and the duplicate-comment check also go through Claude Code and the Notion MCP; the bridge can not poll without a token, so run `mr-watch` from cron. The dev merge never changes the ticket. `Released` is set by hand after the production release.
 
 Without the bridge, run it from cron: `*/15 * * * * notion-auto mr-watch --workspace /path/to/target-repo`. Inspect with `notion-auto mr-watch --list`; register an MR by hand with `notion-auto mr-watch --add --mr-iid <id>`. Agent logs go to `.notion/mr-watch/<iid>.agent.log`.
 
@@ -258,7 +260,7 @@ To get a review handoff when someone assigns you on GitLab (same `@file` flow as
 GITLAB_REVIEW_ON_ASSIGN="true"
 ```
 
-Open a new Cursor chat and attach `@notion-review-<iid>.md`. The agent reviews by following the `meetric-code-review` skill and asks before every GitLab write. After the agent consumes the handoff (read + context built), it must delete that root alias (and `notion-review.md` if it points at the same MR). Remaining root `notion-review-*.md` files = unconsumed reviews. Post only when the user asks:
+Open a new Cursor chat and attach `@notion-review-<iid>.md`. The agent reviews by following the `meetric-code-review` skill and asks before every GitLab write. After the agent consumes the handoff (read + context built), it must run `notion-auto consume notion-review-<iid>.md` (which also takes `notion-review.md` if it is the same MR). Remaining root `notion-review-*.md` files = unconsumed reviews. Post only when the user asks:
 
 ```bash
 notion-auto review-comment --mr-iid <id> --body "<comment>"

@@ -68,6 +68,19 @@ const SCRIPT_MAP = {
     script: path.resolve(TOOLKIT_ROOT, 'scripts/notion-mr-watch.js'),
     prependArgs: [],
   },
+  cleanup: {
+    script: path.resolve(TOOLKIT_ROOT, 'scripts/notion-polling-bridge.js'),
+    prependArgs: [],
+    pageIdFlag: '--cleanup-page-id',
+  },
+  consume: {
+    script: path.resolve(TOOLKIT_ROOT, 'scripts/notion-consume.js'),
+    prependArgs: [],
+  },
+  launch: {
+    script: path.resolve(TOOLKIT_ROOT, 'scripts/notion-launch-agent.js'),
+    prependArgs: [],
+  },
   'slack-review': {
     script: path.resolve(TOOLKIT_ROOT, 'scripts/notion-slack-review.js'),
     prependArgs: [],
@@ -98,10 +111,13 @@ function printUsage() {
       '  done    Push, open one MR to GITLAB_TARGET_BRANCH with reviewers, set the ticket status, and watch the MR',
       '  port    Legacy: port a main-based branch onto <branch>-<target> and open those MRs',
       '  push    Commit changes, push, open MR to GITLAB_TARGET_BRANCH, assign reviewers, and watch the MR',
+      '  launch  Start or continue the background Claude agent for a ticket (--list shows them)',
       '  mr-watch  Fix review threads, merge when approved, and report the deploy on the ticket',
       '  review  Write a GitLab MR review handoff (@notion-review-<iid>.md)',
       '  review-run  Write the handoff and dispatch cursor-agent for the MR',
       '  review-comment  Post a GitLab MR comment after the review discussion',
+      '  consume  Move a read handoff from the repo root to the system trash',
+      '  cleanup  Remove a finished ticket\'s intake files, handoff alias, and worktree (if clean and pushed)',
       '  slack-review  Review MRs you are mentioned on in Slack; approve once every thread is resolved',
       '',
       'Examples:',
@@ -117,7 +133,10 @@ function printUsage() {
       '  na review --mr-iid 42',
       '  na review-run --mr-iid 42',
       '  na review-comment --mr-iid 42 --body "Consider X instead of Y"',
+      '  na consume notion-handoff-<slug>.md',
+      '  na launch --list',
       '  na mr-watch --list',
+      '  na cleanup --page-id <notion-page-id>',
       '  na slack-review --check',
       '',
     ].join('\n'),
@@ -155,6 +174,13 @@ async function main(argv = process.argv) {
 
   const commandArgs = [...args];
   commandArgs.splice(commandIndex, 1);
+  if (target.pageIdFlag) {
+    // `notion-auto cleanup --page-id <id>` runs the bridge's one-shot `--cleanup-page-id <id>`.
+    for (let i = 0; i < commandArgs.length; i += 1) {
+      if (commandArgs[i] === '--page-id') commandArgs[i] = target.pageIdFlag;
+      else if (commandArgs[i].startsWith('--page-id=')) commandArgs[i] = `${target.pageIdFlag}=${commandArgs[i].slice(10)}`;
+    }
+  }
 
   return new Promise((resolve, reject) => {
     const child = spawn('node', [target.script, ...target.prependArgs, ...commandArgs], {

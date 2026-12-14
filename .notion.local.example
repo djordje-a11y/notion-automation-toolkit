@@ -59,6 +59,7 @@ NOTION_CLEANUP_STATUS="Done(Not released)"
 
 NOTION_AUTOMATION_RUNTIME_FILE=".notion/runtime.json"
 NOTION_BRIDGE_STATE_FILE=".notion/bridge-state.json"
+NOTION_BRIDGE_LOG_FILE=".notion/bridge.log"   # "off" disables the bridge log
 NOTION_REQUIRE_LOCAL_IGNORES="true"
 
 # --- Git / branch strategy ---
@@ -118,7 +119,16 @@ NOTION_AGENT_CREATE_CHAT="false"
 # Cheap model for script-driven cursor-agent (intake dispatch). IDE chat uses your chosen model.
 # Use inherit to skip --model injection. Optional override for notion-mcp-handoff.sh: NOTION_MCP_HANDOFF_MODEL
 NOTION_AGENT_MODEL="composer-2.5"
-NOTION_AGENT_COMMAND='$HOME/.local/bin/cursor-agent --mode plan --workspace "$PWD" "Read $NOTION_AGENT_IDE_HANDOFF_FILE and return required sections."'
+# Optional agent to run after intake. Leave unset: --dispatch still prepares the branch, worktree
+# and handoff, and you attach the handoff in your IDE chat. Example (Cursor CLI, no longer used here):
+# NOTION_AGENT_COMMAND='$HOME/.local/bin/cursor-agent --mode plan --workspace "$PWD" "Read $NOTION_AGENT_IDE_HANDOFF_FILE and return required sections."'
+
+# Start one background Claude Code session per ticket instead (follow them with `claude agents`):
+# NOTION_AGENT_COMMAND='notion-auto launch'
+# NOTION_AGENT_LAUNCH_MAX_PARALLEL="3"          # sessions working at once; the rest wait in a queue
+# NOTION_AGENT_LAUNCH_PERMISSION_MODE="auto"    # auto, acceptEdits, plan or manual
+# NOTION_AGENT_LAUNCH_MODEL=""                  # empty = your Claude default model
+# NOTION_AGENT_LAUNCH_NOTIFY="true"             # desktop notification per started session
 
 # --- Agent rules (copy once during setup) ---
 #   mkdir -p .notion
@@ -176,7 +186,7 @@ NOTION_AGENT_RULES_FILE=".notion/agent-rules.md"
 # GITLAB_MR_WATCH_RESOLVE_FIXED="true"
 # Set false to stop at "ready to merge" instead of merging.
 # GITLAB_MR_WATCH_AUTO_MERGE="true"
-# GITLAB_DEPLOY_JOB_NAME="deploy-acceptance"
+# GITLAB_DEPLOY_JOB_NAME="nonprod-acceptance-deploy"   # the CI job that deploys acceptance (default: deploy-<target>)
 # NOTION_DEPLOYED_STATUS="Done(Not released)"
 # mr-watch never moves a ticket backwards: it skips (no comment, no status change) a ticket that is
 # already at/after NOTION_DEPLOYED_STATUS or in a status outside this ladder (Cancelled, Duplicate).
@@ -188,6 +198,19 @@ NOTION_AGENT_RULES_FILE=".notion/agent-rules.md"
 # NOTION_QA_CONFIRM_TEXT="If it works as described, reply to this comment with \"Confirmed on acceptance\". ..."
 # Comma-separated Notion user ids to mention (Ognjen for this team).
 # NOTION_DEPLOYED_MENTION_IDS="00000000-0000-0000-0000-000000000000"
+# How the "Live on acceptance" comment is posted: "mcp" (default) = Claude Code + Notion MCP, as you,
+# mentions work; falls back to the token. "api" = integration token only (mentions need the
+# integration's "Read user information" capability). NOTION_MCP_COMMENT_TOOL names the MCP tool.
+# NOTION_COMMENT_VIA="mcp"
+# NOTION_MCP_COMMENT_TOOL="mcp__notion__notion-create-comment"
+# Without NOTION_API_TOKEN (leave it unset, not set to a revoked token), mr-watch's deploy pass also
+# reads and sets the ticket status and checks for an earlier comment through the Notion MCP
+# (notion-fetch, notion-update-page, notion-get-comments). NOTION_MCP_TOOL_PREFIX names the server.
+# NOTION_MCP_TOOL_PREFIX="mcp__notion__notion-"
+# Without NOTION_API_TOKEN, `notion-auto intake` also reads the ticket (page, comments, images) and
+# writes the Sprint through the Notion MCP: run it by hand per ticket, since the bridge can not poll.
+# Model for those Notion MCP calls (each is one Claude Code run). "inherit" = your default model.
+# NOTION_MCP_MODEL="haiku"
 # Optional override; $MR_WATCH_PROMPT (the full instructions), $MR_WATCH_THREADS_FILE and
 # $MR_WATCH_RESULT_FILE are set for the command. Pass the prompt as "$MR_WATCH_PROMPT", never inline:
 # GITLAB_MR_WATCH_AGENT_COMMAND='...'
@@ -231,6 +254,10 @@ NOTION_AGENT_RULES_FILE=".notion/agent-rules.md"
 # SLACK_TOKEN="xoxp-..."
 # SLACK_REVIEW_CHANNEL_ID="C0C6JLEGFFS"
 # SLACK_REVIEW_USER_ID="U0ARRFCKGRL"
+# mr-watch, with GITLAB_MR_WATCH_AUTO_MERGE="false": once an MR of ours is approved and green, reply
+# in its notifier thread in SLACK_REVIEW_CHANNEL_ID tagging this person to merge it. Needs chat:write.
+# SLACK_MERGE_REQUEST_USER_ID="U0CEXT53EMN"
+# SLACK_MERGE_REQUEST_TEXT="is approved, can you please merge it?"
 # SLACK_REVIEW_INTERVAL_SECONDS="60"
 # Set false to stop at "ready to approve" instead of approving.
 # SLACK_REVIEW_AUTO_APPROVE="true"

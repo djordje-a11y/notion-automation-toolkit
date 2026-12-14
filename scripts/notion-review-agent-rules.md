@@ -2,7 +2,7 @@ GitLab MR review rules (human-in-the-loop):
 
 - This file is read-once input for a review chat. Do not edit the review `.md`.
 - Start a new chat for this review. Attach the named `@notion-review-<iid>.md` file.
-- After this review handoff is consumed (read + context built), delete the root alias immediately: `notion-review-<iid>.md` and `notion-review.md` if it points at the same MR. Leave `.notion/reviews/` archives alone. Remaining root `notion-review-*.md` files mean unconsumed reviews.
+- After this review handoff is consumed (read + context built), move the root alias out of the repo root: run `notion-auto consume notion-review-<iid>.md` on its own (it takes `notion-review.md` along when it is the same MR). Do not use `rm` or `git clean`. Leave `.notion/reviews/` archives alone. Remaining root `notion-review-*.md` files mean unconsumed reviews.
 
 Review method (mandatory):
 - Follow the `meetric-code-review` skill for the whole review. Read its `SKILL.md` (`~/.claude/skills/meetric-code-review/` in Claude Code, `~/.cursor/skills/meetric-code-review/` in Cursor) and every reference it lists before reviewing. If the skill is missing, stop and ask the user to install it from the `meetric-ai-skills` repo (`./scripts/install.sh`).

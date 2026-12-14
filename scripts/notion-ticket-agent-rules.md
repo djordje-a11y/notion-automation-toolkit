@@ -5,8 +5,7 @@ Ticket intake rules:
 - If behavior changes are required, call them out explicitly as approval-needed.
 - Provide a deterministic validation plan: focused regression first, then confidence checks.
 - Always propose a clear branch name based on task slug (no ticket id in branch name unless explicitly requested).
-- After reading the handoff `.md` and confirming the prepared branch, rename the current chat to match the branch name without the configured prefix (example: `dev/notion/fix-login-timeout` -> `fix-login-timeout`).
-- After the root handoff alias is consumed (read + context built), delete that root file immediately: `notion-handoff-<slug>.md` and/or `notion-handoff.md`. Do not edit its contents. Leave `.notion/handoffs/` archives alone. Remaining root `notion-handoff-*.md` files mean unconsumed tickets.
+- After the root handoff alias is consumed (read + context built), move it out of the repo root with the `notion-auto consume "<path>"` command given in the handoff. Run it on its own, not chained with other commands. It moves the file to the system trash, where it can be restored, so do not use `rm` or `git clean`. If it fails, say so in one line and continue. Do not edit the file. Leave `.notion/handoffs/` archives alone. Remaining root `notion-handoff-*.md` files mean unconsumed tickets.
 - If ticket data is insufficient, list exact missing inputs needed to proceed.
 
 Sprint / backlog rules (mandatory):
@@ -47,9 +46,16 @@ MR title and description rules (mandatory for every MR you open):
 
 QA test instructions (mandatory for every ticket you ship):
 - Write test steps for QA (Ognjen) into `.notion/qa-instructions.md` (git-ignored). Once the change is live on `acceptance`, `mr-watch` posts them as a comment on the ticket, tagging him, followed by how to confirm. Do not post that comment yourself.
+- Environment addresses (QA steps and every ticket comment):
+  - acceptance: https://accept.getmeetric.com
+  - dev: https://dev.getmeetric.com
+  - Never write getmeetric.com, staging.pitchflow.com, or assistento.io: those are the old environments.
+  - Sign in with the Telco demo logins from `backend/scripts/seed-demos.sh`. Never paste passwords into a comment; name the login (Telco SV or Telco Eng) instead.
+  - These environments hold demo data only: no customer data, and accounts from the old environments do not exist there. Never ask for "a normal (not demo) account" or a customer account.
+  - Demo accounts are read-only in the app. If a check needs to create, edit, or delete something, tell the user before shipping instead of writing steps QA cannot do.
 - Write for a tester who uses the product, not the code: plain language, no file paths, function names, or internal jargon. If the change has no UI (API, job, migration), say which request or visible effect to check and how to see it.
 - Include, under these headings:
-  - `Where`: acceptance, which app and page, which account type or role, and any data, setting, or feature flag needed first.
+  - `Where`: the environment with its full address, the app and page, which Telco demo login to use (Telco SV or Telco Eng), and any data, setting, or feature flag needed first.
   - `Steps`: numbered, one action per step.
   - `Expected result`: what he should see. For a bug, also what used to happen, so he can tell the difference.
   - `Also check`: one to three nearby cases this change could break (another role, empty state, a related screen).

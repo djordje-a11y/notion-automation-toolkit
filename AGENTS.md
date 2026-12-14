@@ -203,6 +203,8 @@ Manual intake test (bypasses polling — useful for debugging):
 notion-auto intake --workspace /path/to/target-repo --page-id <notion-page-id> --dispatch
 ```
 
+For several tickets at once, run `notion-auto handoff` and paste the ticket links (any text containing them; empty line to finish), or pass them as arguments. Each goes through `intake --dispatch` in turn, and a summary lists the `@notion-handoff-<slug>.md` to attach for each. The repo is remembered after the first run (`~/.config/notion-auto/workspace`), so it works from any folder; `--no-dispatch` makes handoffs without branches or worktrees.
+
 Without `NOTION_API_TOKEN` (leave it unset), intake reads the ticket through Claude Code and the Notion MCP: one small-model run (`NOTION_MCP_MODEL`, default `haiku`, about one cent) fetches the page, its data source, its comments and the images it cites, and the script converts the raw results, so the handoff matches the token version. The Sprint assignment is written through the MCP too. `--page-id` also takes the ticket URL. The bridge can not poll without a token, so start intake by hand for each ticket; `claude mcp list` must show `notion` connected. Log: `.notion/intake/notion-mcp.log`.
 
 ### Phase 6 — Optional GitLab done-flow
@@ -224,7 +226,7 @@ Then after implementation, from the acceptance-based ticket worktree:
 notion-auto done --mr-title "<title>" --mr-description-file .notion/mr-description.md --qa-file .notion/qa-instructions.md
 ```
 
-It checks the branch was cut from `acceptance` and the token belongs to `GITLAB_MR_AUTHOR_ID`. Then it pushes the branch and opens the MR into `acceptance`. It cherry-picks the commits onto `<branch>-dev` (cut from the latest `dev`) and opens the MR into `dev`. On both MRs it sets the MR creator as Assignee and assigns `GITLAB_REVIEWER_IDS` as reviewers. It leaves the ticket `In progress`, and (with `GITLAB_MR_WATCH=true`) hands both MRs to `notion-auto mr-watch`. On a cherry-pick conflict it stops with the port worktree path: resolve there, `git cherry-pick --continue`, and re-run `done`.
+It checks the branch was cut from `acceptance` and the token belongs to `GITLAB_MR_AUTHOR_ID`. Then it pushes the branch and opens the MR into `acceptance`. It cherry-picks the commits onto `<branch>-dev` (cut from the latest `dev`) and opens the MR into `dev`. On both MRs it sets the MR creator as Assignee and assigns `GITLAB_REVIEWER_IDS` as reviewers. It leaves the ticket `In progress`, and (with `GITLAB_MR_WATCH=true`) hands the acceptance MR to `notion-auto mr-watch`. The dev port MR still gets the review fixes but is merged by hand; set `GITLAB_MR_WATCH_PORT_MRS=true` to have mr-watch follow it too. On a cherry-pick conflict it stops with the port worktree path: resolve there, `git cherry-pick --continue`, and re-run `done`.
 
 Configure the reviewers (numeric GitLab user IDs for Goran and Stefan):
 

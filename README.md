@@ -121,6 +121,7 @@ notion-auto check        --workspace /path/to/repo
 notion-auto start        --workspace /path/to/repo
 notion-auto stop         --workspace /path/to/repo
 notion-auto bridge       --workspace /path/to/repo
+notion-auto handoff                                    # paste ticket links (empty line to finish): branch, worktree and handoff for each
 notion-auto intake       --workspace /path/to/repo --page-id <notion-page-id or ticket URL> --dispatch   # no token: reads the ticket through the Notion MCP
 notion-auto reply-latest --workspace /path/to/repo --page-id <notion-page-id> --body "Fix is implemented."
 notion-auto reply-latest --workspace /path/to/repo --page-id <notion-page-id> --body-file ./reply.md --set-status "Done(Not released)"
@@ -263,7 +264,7 @@ The command:
 4. ports the ticket commits to `dev`: cuts `<branch>-dev` from the latest `dev` in a temporary worktree under `../<repo>-ports/`, cherry-picks the commits (`-x`), pushes, and opens (or reuses) the MR into `dev` with the same title and description
 5. sets the MR creator as Assignee and assigns `GITLAB_REVIEWER_IDS` (this team: Goran and Stefan's GitLab user IDs) as reviewers on both MRs
 6. leaves the Notion ticket `In progress` (set `NOTION_DEPLOYING_STATUS` or `--set-status` to change one)
-7. registers both MRs with `notion-auto mr-watch` when `GITLAB_MR_WATCH=true` (`--watch false` skips it), together with the QA test steps from `--qa-file`. With mr-watch on, a new MR is refused without `--qa-file`.
+7. registers the acceptance MR with `notion-auto mr-watch` when `GITLAB_MR_WATCH=true` (the dev port MR too only with `GITLAB_MR_WATCH_PORT_MRS=true`; otherwise it still gets the review fixes but is merged by hand) (`--watch false` skips it), together with the QA test steps from `--qa-file`. With mr-watch on, a new MR is refused without `--qa-file`.
 
 Re-running `done` is safe: it pushes new commits, reuses both MRs, and cherry-picks only the commits the `-dev` branch does not have yet. If the cherry-pick conflicts, the command stops (the acceptance MR is already open) and prints the port worktree path. Resolve the conflict there, `git cherry-pick --continue`, and re-run `done`. If you fixed the port by committing your own change instead, re-run with `--accept-port-as-is true`. `--port false` skips the dev port. `notion-auto port` runs only the port step.
 

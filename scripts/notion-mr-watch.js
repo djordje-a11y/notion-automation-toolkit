@@ -678,10 +678,12 @@ async function syncPorts(config, entry, mr, worktree) {
       notionApiVersion: config.notionApiVersion,
       dryRun: false,
     });
-    await registerPortMrs(config.rootWorkspace, result.ports, {
-      pageId: entry.pageId,
-      title: String(mr?.title || entry.title || ''),
-    });
+    if (config.watchPortMrs) {
+      await registerPortMrs(config.rootWorkspace, result.ports, {
+        pageId: entry.pageId,
+        title: String(mr?.title || entry.title || ''),
+      });
+    }
     for (const port of result.ports) {
       if (port.skippedBecauseAlreadyOnTarget) continue;
       print(`MR !${entry.iid}: fix ported to ${port.portBranch} (${port.mrUrl || 'MR URL missing'}).`, colors.green);
@@ -1566,6 +1568,9 @@ async function resolveConfig(args, workspace) {
     resolveFixed: parseBoolean(value('GITLAB_MR_WATCH_RESOLVE_FIXED'), true),
     autoMerge: parseBoolean(value('GITLAB_MR_WATCH_AUTO_MERGE'), true),
     discover: parseBoolean(value('GITLAB_MR_WATCH_DISCOVER'), true),
+    // Port MRs into dev still get the review fixes, but are only followed (merged, merge asked
+    // for on Slack) when this is true.
+    watchPortMrs: parseBoolean(value('GITLAB_MR_WATCH_PORT_MRS'), false),
     slackToken: value('SLACK_TOKEN'),
     slackApiUrl: value('SLACK_API_URL', DEFAULT_SLACK_API_URL).replace(/\/$/, ''),
     slackChannelId: value('SLACK_REVIEW_CHANNEL_ID'),
@@ -1664,6 +1669,8 @@ async function discoverOwnMrs(config, authorId) {
     if (mr.draft || mr.work_in_progress) continue;
     const branch = String(mr.source_branch || '');
     const isMain = mr.target_branch === config.targetBranch;
+    // MRs into dev are listed only to find the port of an acceptance MR, not followed themselves.
+    if (!isMain && !config.watchPortMrs) continue;
     const worktreePath = isMain ? await findWorktreeForBranch(config.rootWorkspace, branch) : '';
     // A port branch (`fix/foo-dev`, or `fix/foo-acceptance` from the older dev-first flow)
     // belongs to the ticket of `fix/foo`.
@@ -1792,6 +1799,12 @@ async function main(argv = process.argv) {
     for (const entry of entries) {
       entry.handledNotes = entry.handledNotes || {};
       const before = JSON.parse(JSON.stringify(entry));
+      const isPort = entry.notifyDeploy === false || (entry.targetBranch && entry.targetBranch !== config.targetBranch);
+      if (isPort && !config.watchPortMrs && entry.phase === 'review') {
+        entry.phase = 'done';
+        entry.unwatchedReason = 'port MRs are not watched (GITLAB_MR_WATCH_PORT_MRS=false)';
+        print(`MR !${entry.iid}: ${entry.targetBranch} port MR, no longer watched; it is merged by hand.`, colors.dim);
+      }
       // An MR merged during this pass gets its first deploy check on the next deploy pass.
       try {
         if (entry.phase === 'review' && phase !== 'deploy') {

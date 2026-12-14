@@ -415,7 +415,7 @@ The title and description come from the `meetric-mr-create` skill; the toolkit r
 5. Cherry-picks the ticket commits onto `<branch>-dev` (cut from the latest `dev`), pushes it, and opens or reuses the MR into `dev`
 6. Sets the MR creator as Assignee and assigns `GITLAB_REVIEWER_IDS` as reviewers on both MRs
 7. Leaves the Notion ticket `In progress`
-8. Registers both MRs with `notion-auto mr-watch` (with `GITLAB_MR_WATCH=true`), with the QA test steps from `--qa-file .notion/qa-instructions.md` (required for a new MR while mr-watch is on)
+8. Registers the acceptance MR (and the dev port MR only with `GITLAB_MR_WATCH_PORT_MRS=true`) with `notion-auto mr-watch` (with `GITLAB_MR_WATCH=true`), with the QA test steps from `--qa-file .notion/qa-instructions.md` (required for a new MR while mr-watch is on)
 
 No MR is opened into `main`. `GITLAB_REVIEWER_IDS` is required. For this team those IDs are Goran and Stefan. If the dev cherry-pick conflicts, resolve it in the printed port worktree, `git cherry-pick --continue`, and re-run `done`.
 

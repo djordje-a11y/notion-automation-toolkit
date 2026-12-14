@@ -566,6 +566,12 @@ async function main(argv = process.argv) {
       getOptionalArg(args, 'watch', process.env.GITLAB_MR_WATCH || loadedEnv.values.GITLAB_MR_WATCH || 'false'),
       false,
     ),
+    // The dev port MR is opened and kept in step with review fixes, but only watched (merged,
+    // merge asked for on Slack) when GITLAB_MR_WATCH_PORT_MRS=true.
+    watchPortMrs: parseBoolean(
+      process.env.GITLAB_MR_WATCH_PORT_MRS || loadedEnv.values.GITLAB_MR_WATCH_PORT_MRS || 'false',
+      false,
+    ),
     pushOnly: parseBoolean(getOptionalArg(args, 'push-only', 'false'), false),
     dryRun: parseBoolean(getOptionalArg(args, 'dry-run', 'false'), false),
     json: parseBoolean(getOptionalArg(args, 'json', 'false'), false),
@@ -862,7 +868,7 @@ async function main(argv = process.argv) {
   }
 
   let portWatchEntries = [];
-  if (config.watch && !config.dryRun && portResult) {
+  if (config.watch && config.watchPortMrs && !config.dryRun && portResult) {
     portWatchEntries = await registerPortMrs(config.rootWorkspace, portResult.ports, {
       pageId: config.pageId,
       title: config.mrTitle,

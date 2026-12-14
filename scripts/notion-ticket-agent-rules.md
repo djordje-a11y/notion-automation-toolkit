@@ -36,11 +36,13 @@ Completion and handoff rules (mandatory when user asks to commit or ship):
     1) verify staged diff is not empty
     2) commit staged changes only (do not auto-add unrelated files)
     3) ship to `acceptance` with `notion-auto done` (see delivery rules)
+- Shipping is your job, not the user's. When the user says "ship it", "open the MR", "done", `staged push` or similar: commit (as above), write the MR title, description and QA steps, show all three in one message, and after the user's OK run `notion-auto done` yourself from the ticket worktree. Never ask the user to run `notion-auto done` or paste the command for them to run.
 
 MR title and description rules (mandatory for every MR you open):
 - The toolkit no longer writes MR text. `notion-auto done` and `notion-auto push` refuse to open a new MR without `--mr-title` and a description.
 - Write both with the `meetric-mr-create` skill. Before writing, read its `SKILL.md` (`~/.claude/skills/meetric-mr-create/` in Claude Code, `~/.cursor/skills/meetric-mr-create/` in Cursor), its `references/mr-description-style.md`, and the shared references it lists. If the skill is missing, stop and ask the user to install it from the `meetric-ai-skills` repo (`./scripts/install.sh`).
 - Follow the skill for the title format, the sections for the MR type, and its honesty rules. The target branch is `acceptance`; the same title and description are reused on the `dev` port MR.
+- Link the Notion ticket in the description (its URL). `mr-watch` finds the ticket through that link; without it QA is not told when the change is live.
 - Write the description to `.notion/mr-description.md` (git-ignored, so the worktree stays clean), then show the user the exact title and description and wait for confirmation before shipping.
 - In this workflow `notion-auto done` replaces the skill's MCP create step and its "never push" rule, because the user asked to ship. Do not add a `Draft:` prefix unless the user asks: these MRs go straight to reviewers.
 
@@ -83,15 +85,15 @@ Delivery rules (mandatory once the user asks to commit or ship):
   4) cherry-picks the ticket commits onto `<branch>-dev` (cut from the latest `dev`), pushes it, and opens (or reuses) the MR into `dev`
   5) sets the MR creator as Assignee and assigns the reviewers in `GITLAB_REVIEWER_IDS` (Goran and Stefan) on both MRs
   6) leaves the Notion ticket `In progress`
-  7) hands both MRs to `notion-auto mr-watch`, with the QA steps
+  7) hands the acceptance MR to `notion-auto mr-watch`, with the QA steps. The dev port MR is not watched: it is reviewed and merged by hand.
 - If the dev cherry-pick conflicts, the command stops with the port worktree path. The acceptance MR is already open. Resolve the conflict in that worktree, `git cherry-pick --continue`, then re-run the same `notion-auto done` command from the ticket branch. If you fixed the port by committing your own change, re-run with `--accept-port-as-is true`.
-- After that, `mr-watch` (run by the bridge) owns both MRs:
-  - every 15 minutes it sends unresolved review threads on the acceptance MR to an agent in the ticket worktree, pushes the fixes, cherry-picks them onto the `-dev` port MR, replies on each thread, and resolves the fixed ones. Threads on the dev MR need a person.
-  - when an MR has no open thread, a reviewer approved after the last automatic fix, and the pipeline passed, it merges that MR
-  - every 15 minutes after the acceptance merge it checks the `acceptance` deploy; once `deploy-acceptance` succeeded it comments "Live on acceptance" on the ticket tagging Ognjen, with your QA steps and how to confirm, and sets the status to `Done(Not released)`. The dev merge does not change the ticket.
-  - an MR you opened another way (by hand, or with the meetric-mr-create skill) into `acceptance` or `dev` is picked up on the next pass the same way, as long as it is not a draft and links the Notion ticket in its description.
+- After that, `mr-watch` (run from cron every 15 minutes) owns the acceptance MR:
+  - it sends unresolved review threads on the acceptance MR to an agent in the ticket worktree, pushes the fixes, cherry-picks them onto the `-dev` port MR, replies on each thread, and resolves the fixed ones. Threads on the dev MR need a person.
+  - when the acceptance MR has no open thread, a reviewer approved after the last automatic fix, and the pipeline passed, it asks Ognjen on Slack (in the MR's #project-reviews thread) to merge it
+  - after the acceptance merge it checks the `acceptance` deploy; once `nonprod-acceptance-deploy` succeeded it comments "Live on acceptance" on the ticket tagging Ognjen, with your QA steps and how to confirm, sets the status to `Done(Not released)`, and removes the ticket worktree. The dev merge does not change the ticket.
+  - an MR you opened another way (by hand, or with the meetric-mr-create skill) into `acceptance` is picked up on the next pass the same way, as long as it is not a draft and links the Notion ticket in its description.
   - `Released` is set by hand after the production release.
-- Ticket statuses: `In progress` triggers intake (changing a ticket from any other status to `In progress` picks it up). `Done(Not released)` removes the ticket worktree. Do not set statuses yourself.
+- Ticket statuses: handoffs are made with `notion-auto handoff` (the user pastes ticket links); a status change in Notion starts nothing. Do not set statuses yourself.
 - Do not merge an MR yourself, do not enable GitLab auto-merge, and do not post the deploy comment yourself.
 - Do not assign reviewers yourself. If the command fails because `GITLAB_REVIEWER_IDS` is missing, ask for Goran and Stefan's numeric GitLab user IDs and add them to `.notion.local`.
 - If the command refuses the branch because it was cut from `dev` or `main`, stop and tell the user. Do not rebase it on your own.

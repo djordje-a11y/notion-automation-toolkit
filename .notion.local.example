@@ -207,6 +207,8 @@ NOTION_AGENT_RULES_FILE=".notion/agent-rules.md"
 # reads and sets the ticket status and checks for an earlier comment through the Notion MCP
 # (notion-fetch, notion-update-page, notion-get-comments). NOTION_MCP_TOOL_PREFIX names the server.
 # NOTION_MCP_TOOL_PREFIX="mcp__notion__notion-"
+# mr-watch follows only the acceptance MR; "true" also follows (merges, asks to merge) the dev port MR.
+# GITLAB_MR_WATCH_PORT_MRS="false"
 # Without NOTION_API_TOKEN, `notion-auto intake` also reads the ticket (page, comments, images) and
 # writes the Sprint through the Notion MCP: run it by hand per ticket, since the bridge can not poll.
 # Model for those Notion MCP calls (each is one Claude Code run). "inherit" = your default model.

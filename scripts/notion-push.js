@@ -550,7 +550,10 @@ async function main(argv = process.argv) {
       const prefix = mrUrl ? `${config.targetBranch} MR is open (${mrUrl}). ` : '';
       fail(`${prefix}${error?.message || error}`);
     }
-    if (config.watch && !config.dryRun) {
+    const watchPortMrs = ['1', 'true', 'yes', 'on'].includes(
+      String(process.env.GITLAB_MR_WATCH_PORT_MRS || loadedEnv.values.GITLAB_MR_WATCH_PORT_MRS || 'false').trim().toLowerCase(),
+    );
+    if (config.watch && watchPortMrs && !config.dryRun) {
       await registerPortMrs(config.rootWorkspace, portResult.ports, { pageId, title: portMrTitle });
     }
   }

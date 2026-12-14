@@ -256,7 +256,7 @@ NOTION_AGENT_RULES_FILE=".notion/agent-rules.md"
 # SLACK_REVIEW_USER_ID="U0ARRFCKGRL"
 # mr-watch, with GITLAB_MR_WATCH_AUTO_MERGE="false": once an MR of ours is approved and green, reply
 # in its notifier thread in SLACK_REVIEW_CHANNEL_ID tagging this person to merge it. Needs chat:write.
-# SLACK_MERGE_REQUEST_USER_ID="U0CEXT53EMN"
+# SLACK_MERGE_REQUEST_USER_ID="U0A22HDEHEH"   # Ognjen
 # SLACK_MERGE_REQUEST_TEXT="is approved, can you please merge it?"
 # SLACK_REVIEW_INTERVAL_SECONDS="60"
 # Set false to stop at "ready to approve" instead of approving.

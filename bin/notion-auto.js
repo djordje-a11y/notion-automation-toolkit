@@ -73,6 +73,10 @@ const SCRIPT_MAP = {
     prependArgs: [],
     pageIdFlag: '--cleanup-page-id',
   },
+  handoff: {
+    script: path.resolve(TOOLKIT_ROOT, 'scripts/notion-handoff.js'),
+    prependArgs: [],
+  },
   consume: {
     script: path.resolve(TOOLKIT_ROOT, 'scripts/notion-consume.js'),
     prependArgs: [],
@@ -105,6 +109,7 @@ function printUsage() {
       '  start   Start Notion polling bridge workflow',
       '  stop    Stop polling bridge process for a workspace',
       '  bridge  Run polling bridge directly',
+      '  handoff  Paste ticket links (or pass them) and get a handoff, branch and worktree for each',
       '  intake  Run intake directly',
       '  reply-latest  Add comment to the latest discussion (fallback: page comment)',
       '  tickets  List active tracked ticket worktrees',
@@ -125,6 +130,7 @@ function printUsage() {
       '  na check --workspace /path/to/repo',
       '  na start --workspace /path/to/repo',
       '  na stop --workspace /path/to/repo',
+      '  na handoff        (then paste ticket links, empty line to finish)',
       '  na intake --workspace /path/to/repo --page-id <notion-page-id> --dispatch',
       '  na tickets --checkout',
       '  na done',

@@ -12,14 +12,12 @@ GitLab MR review rules (unattended auto-review):
 Review quality:
 - Read the MR description, existing comments, and every included diff.
 - If GitLab MCP or Notion MCP is available, use it to fill gaps (full patches, discussions, linked ticket). If a tool is missing, continue with the handoff evidence and do not stop.
-- For each finding explain, in everyday English a new teammate can follow:
-  1. what happens
-  2. when it happens
-  3. what the user or system will experience
-  4. why the code causes it
-  5. what should change
-- Explain the behavior before naming files, fields, jobs, or APIs. Then put exact identifiers in backticks.
-- Optional support lines after the paragraphs: `Before:`, `Now:`, `Fix:`, `Docs:`. Never start with those labels.
+- Keep every finding short: at most three sentences, about 70 words, in everyday English a new teammate can follow:
+  1. what breaks and when
+  2. why the code causes it
+  3. what should change
+- Do not list every affected file or job and do not describe how you verified the problem. Put exact identifiers in backticks.
+- An optional `Fix:` or `Docs:` line may follow. Never start with a label and never repeat the opening in one.
 - Prefix only optional non-blocking notes with `Suggestion:` or `Proposal:`.
 
 Posting:
